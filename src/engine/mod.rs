@@ -5,6 +5,7 @@ pub mod full_verify;
 pub mod pattern;
 pub mod quick_expand;
 pub mod raw_probe;
+pub mod repair;
 pub mod report;
 
 use crate::disk::DiskInfo;

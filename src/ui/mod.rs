@@ -1,14 +1,17 @@
 pub mod block_map;
 pub mod chip_panel;
+pub mod repair_panel;
 pub mod results_panel;
 pub mod sidebar;
 pub mod speed_chart;
 
 use crate::chip::{probe_disk_chip, run_innostor_deep_probe, ChipDatabase, ChipInspection};
 use crate::disk::{disk_info_for_custom_path, scan_disks, DiskInfo};
+use crate::engine::repair::{spawn_repair_job, RepairRunState};
 use crate::engine::report::{format_json_report, format_markdown_report};
 use crate::engine::{spawn_test, LiveTestSnapshot, TestConfig, TestMode};
 use chip_panel::{ChipPanelAction, ChipPanelState};
+use repair_panel::{RepairPanelAction, RepairPanelState};
 use egui::{Color32, CornerRadius, RichText, Stroke};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,9 +26,14 @@ pub struct MyDiskTestApp {
     config: TestConfig,
     /// When true, displays the ChipGenius-style Controller & NAND Flash inspection tab
     chip_view_active: bool,
+    /// When true, displays the Bad-Block Masking & Fake-Capacity Shrink Repair Center tab
+    repair_view_active: bool,
     chip_db: Arc<ChipDatabase>,
     chip_inspection: Option<ChipInspection>,
     chip_panel_state: ChipPanelState,
+    repair_panel_state: RepairPanelState,
+    repair_state: Option<Arc<Mutex<RepairRunState>>>,
+    repair_cancel: Option<Arc<AtomicBool>>,
     /// Non-blocking background disk scan channel
     disk_scan_rx: Option<Receiver<(Vec<DiskInfo>, Option<PathBuf>, bool)>>,
     is_scanning_disks: bool,
@@ -71,9 +79,13 @@ impl MyDiskTestApp {
             dark_mode: true,
             config: TestConfig::default(),
             chip_view_active: false,
+            repair_view_active: false,
             chip_db,
             chip_inspection: None,
             chip_panel_state: ChipPanelState::default(),
+            repair_panel_state: RepairPanelState::default(),
+            repair_state: None,
+            repair_cancel: None,
             disk_scan_rx: None,
             is_scanning_disks: false,
             chip_probe_rx: None,
@@ -168,11 +180,19 @@ impl MyDiskTestApp {
     }
 
     fn is_running(&self) -> bool {
-        self.active_state
+        let test_running = self
+            .active_state
             .as_ref()
             .and_then(|s| s.lock().ok())
             .map(|s| s.running)
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let repair_running = self
+            .repair_state
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map(|s| s.running)
+            .unwrap_or(false);
+        test_running || repair_running
     }
 
     fn current_snapshot(&self) -> Option<LiveTestSnapshot> {
@@ -291,7 +311,7 @@ impl eframe::App for MyDiskTestApp {
                             .color(Color32::from_rgb(56, 189, 248)),
                     );
                     ui.label(
-                        RichText::new("v1.6.2  •  扩容检测 / 坏块扫描 / HD Tune 错误扫描 / 主控闪存 / 速度基准 / 老化拷机")
+                        RichText::new("v1.7.0  •  扩容检测 / 坏块扫描 / 坏块屏蔽维修 / 主控闪存 / 速度基准 / 老化拷机")
                             .weak()
                             .small(),
                     );
@@ -338,7 +358,7 @@ impl eframe::App for MyDiskTestApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("MyDiskTest Next v1.6.2")
+                        RichText::new("MyDiskTest Next v1.7.0")
                             .small()
                             .weak(),
                     );
@@ -376,6 +396,9 @@ impl eframe::App for MyDiskTestApp {
                     sidebar::SidebarAction::SelectDisk(idx) => {
                         self.selected_disk = Some(idx);
                         self.allow_system_disk = false;
+                        // Reset explicit repair confirmation & auto shrink value whenever switching disks!
+                        self.repair_panel_state.confirm_backup_done = false;
+                        self.repair_panel_state.shrink_target_gb = 0.0;
                         self.start_chip_probe(ctx, None);
                     }
                     sidebar::SidebarAction::PickCustomFolder => {
@@ -500,6 +523,58 @@ impl eframe::App for MyDiskTestApp {
                     return;
                 }
 
+                if self.repair_view_active {
+                    let selected = self.selected_disk.and_then(|i| self.disks.get(i)).cloned();
+                    let snap = self.current_snapshot();
+                    let repair_snap = self
+                        .repair_state
+                        .as_ref()
+                        .and_then(|s| s.lock().ok())
+                        .map(|s| s.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("repair_panel_main_scroll")
+                        .show(ui, |ui| {
+                            match repair_panel::render_repair_panel(
+                                ui,
+                                selected.as_ref(),
+                                snap.as_ref(),
+                                self.chip_inspection.as_ref(),
+                                repair_snap.as_ref(),
+                                &mut self.repair_panel_state,
+                            ) {
+                                RepairPanelAction::JumpToTestMode(mode) => {
+                                    self.repair_view_active = false;
+                                    self.chip_view_active = false;
+                                    self.config.mode = mode;
+                                }
+                                RepairPanelAction::StartOperation(op) => {
+                                    if let Some(disk) = selected.clone() {
+                                        let egui_ctx = ctx.clone();
+                                        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                            egui_ctx.request_repaint();
+                                        });
+                                        let (st, canc) = spawn_repair_job(disk, op, Some(cb));
+                                        self.repair_state = Some(st);
+                                        self.repair_cancel = Some(canc);
+                                        self.repair_panel_state.confirm_backup_done = false;
+                                        self.toast = Some("已启动后台安全维修任务，请留意管理员授权弹窗。".to_string());
+                                    }
+                                }
+                                RepairPanelAction::CancelOperation => {
+                                    if let Some(ref c) = self.repair_cancel {
+                                        c.store(true, Ordering::Relaxed);
+                                        self.toast = Some("正在安全停止维修操作...".to_string());
+                                    }
+                                }
+                                RepairPanelAction::RefreshDisks => {
+                                    self.refresh_disks(ctx);
+                                }
+                                RepairPanelAction::None => {}
+                            }
+                        });
+                    return;
+                }
+
                 // 2. Mode Options + Start/Stop Button
                 self.render_config_and_controls(ui, ctx, is_running);
                 ui.add_space(10.0);
@@ -609,13 +684,15 @@ impl MyDiskTestApp {
             (TestMode::Aging, "🔥 老化拷机"),
         ];
 
-        ui.columns(6, |cols| {
+        ui.columns(7, |cols| {
             for (i, (mode, label)) in modes.iter().enumerate() {
-                let selected = !self.chip_view_active && self.config.mode == *mode;
+                let selected = !self.chip_view_active
+                    && !self.repair_view_active
+                    && self.config.mode == *mode;
                 let btn = egui::Button::new(
                     RichText::new(*label)
                         .strong()
-                        .size(12.5)
+                        .size(12.0)
                         .color(if selected {
                             Color32::WHITE
                         } else {
@@ -632,6 +709,7 @@ impl MyDiskTestApp {
 
                 if cols[i].add_enabled(!is_running, btn).clicked() {
                     self.chip_view_active = false;
+                    self.repair_view_active = false;
                     self.config.mode = *mode;
                     // Adjust sensible defaults when switching modes
                     match mode {
@@ -667,7 +745,7 @@ impl MyDiskTestApp {
             let chip_btn = egui::Button::new(
                 RichText::new("🔬 主控闪存")
                     .strong()
-                    .size(12.5)
+                    .size(12.0)
                     .color(if chip_selected {
                         Color32::WHITE
                     } else {
@@ -684,9 +762,35 @@ impl MyDiskTestApp {
 
             if cols[5].add_enabled(!is_running, chip_btn).clicked() {
                 self.chip_view_active = true;
+                self.repair_view_active = false;
                 if self.chip_inspection.is_none() && !self.is_probing_chip {
                     self.start_chip_probe(cols[5].ctx(), None);
                 }
+            }
+
+            // 7th Tab: Bad-Block Masking & Fake-Capacity Shrink Repair Center
+            let repair_selected = self.repair_view_active;
+            let repair_btn = egui::Button::new(
+                RichText::new("🛠 坏块维修")
+                    .strong()
+                    .size(12.0)
+                    .color(if repair_selected {
+                        Color32::WHITE
+                    } else {
+                        cols[6].visuals().text_color()
+                    }),
+            )
+            .fill(if repair_selected {
+                Color32::from_rgb(180, 83, 9)
+            } else {
+                cols[6].visuals().widgets.inactive.weak_bg_fill
+            })
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(cols[6].available_width(), 36.0));
+
+            if cols[6].add_enabled(!is_running, repair_btn).clicked() {
+                self.repair_view_active = true;
+                self.chip_view_active = false;
             }
         });
     }

@@ -18,6 +18,10 @@ fn main() -> eframe::Result<()> {
         let code = engine::error_scan::run_cli_worker(&args[2..]);
         std::process::exit(code);
     }
+    if args.len() >= 2 && args[1] == "--repair-worker" {
+        let code = engine::repair::run_cli_worker(&args[2..]);
+        std::process::exit(code);
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MyDiskTest Next — 跨平台磁盘扩容与性能检测工具")
