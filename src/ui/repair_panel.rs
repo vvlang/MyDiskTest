@@ -16,8 +16,12 @@ pub enum RepartitionStrategy {
 }
 
 pub struct RepairPanelState {
-    /// Safety margin (in MiB) added around bad zones during isolation repartitioning
+    /// Safety margin (in MiB) added around bad/slow zones during isolation repartitioning
     pub margin_mb: u64,
+    /// Include slow / degraded NAND blocks (`BlockState::Slow` or below `slow_cutoff_mb_s`) in repair & masking
+    pub include_slow_blocks: bool,
+    /// Speed threshold (MB/s) for slow-zone masking & post-refresh verification (0 = all yellow Slow blocks)
+    pub slow_cutoff_mb_s: f64,
     /// Optional manual bad range override (in MiB)
     pub manual_bad_start_mb: f64,
     pub manual_bad_end_mb: f64,
@@ -39,6 +43,8 @@ impl Default for RepairPanelState {
     fn default() -> Self {
         Self {
             margin_mb: 16,
+            include_slow_blocks: false,
+            slow_cutoff_mb_s: 5.0,
             manual_bad_start_mb: 0.0,
             manual_bad_end_mb: 0.0,
             use_manual_bad_range: false,
@@ -90,7 +96,14 @@ pub fn render_repair_panel(
 
     // Only reuse test snapshot if it belongs to the currently selected disk!
     let matching_snap = snapshot.filter(|s| s.disk.mount_point == disk.mount_point);
-    let diag = analyze_repair_plan(disk, matching_snap, chip, panel_state.margin_mb);
+    let diag = analyze_repair_plan(
+        disk,
+        matching_snap,
+        chip,
+        panel_state.margin_mb,
+        panel_state.include_slow_blocks,
+        panel_state.slow_cutoff_mb_s,
+    );
     let is_repair_running = repair_run.map(|r| r.running).unwrap_or(false);
     let target_check = validate_repair_target(disk);
 
@@ -261,23 +274,49 @@ pub fn render_repair_panel(
             .inner_margin(14.0)
             .show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                ui.strong(RichText::new("🔧 一、精细坏块软修复与 FAT 坏簇永久屏蔽").size(14.0));
+                ui.strong(RichText::new("🔧 一、精细坏块/慢区软修复与 FAT 坏簇永久屏蔽").size(14.0));
                 ui.small(
-                    RichText::new("适合零散坏块：先尝试覆写触发主控 FTL 备用块替换，无法恢复的再写入 FAT32/exFAT 永久坏簇表。")
+                    RichText::new("支持零散坏块与老化慢速区：先覆写刷新电荷/唤醒 FTL 重映射，仍不达标的再写入 FAT32/exFAT 永久坏簇表。")
                         .weak(),
                 );
                 ui.separator();
 
+                // Slow-zone inclusion & custom speed threshold control
+                ui.horizontal_wrapped(|ui| {
+                    let slow_lbl = if diag.slow_block_count > 0 {
+                        format!(
+                            "🟡 同时纳入慢速/弱块区域（已检出 {} 块 / {}）",
+                            diag.slow_block_count,
+                            format_bytes(diag.total_slow_bytes)
+                        )
+                    } else {
+                        "🟡 同时纳入慢速/弱块区域（提前屏蔽老化降速区）".to_string()
+                    };
+                    ui.checkbox(&mut panel_state.include_slow_blocks, slow_lbl);
+                });
+                if panel_state.include_slow_blocks {
+                    ui.horizontal(|ui| {
+                        ui.small("慢速判定阈值 (< MB/s，0 = 全部黄色慢块):");
+                        ui.add(
+                            egui::DragValue::new(&mut panel_state.slow_cutoff_mb_s)
+                                .range(0.0..=500.0)
+                                .speed(0.5)
+                                .fixed_decimals(1),
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+
                 if effective_bad_ranges.is_empty() {
                     ui.colored_label(
                         Color32::from_rgb(148, 163, 184),
-                        "当前无已定位的坏块区间（请先运行「🔍 错误扫描」或勾选下方手动输入区间）。",
+                        "当前无已定位的坏块/慢速区间（请先运行「🔍 错误扫描」、勾选上方纳入慢速区，或手动输入区间）。",
                     );
                 } else {
                     let total_bad: u64 = effective_bad_ranges.iter().map(|r| r.len()).sum();
                     ui.label(
                         RichText::new(format!(
-                            "已定位 {} 段故障区间（合计 {}）：",
+                            "已锁定 {} 段目标修复/屏蔽区间（合计 {}）：",
                             effective_bad_ranges.len(),
                             format_bytes(total_bad)
                         ))
@@ -298,7 +337,7 @@ pub fn render_repair_panel(
                 }
 
                 ui.add_space(6.0);
-                ui.checkbox(&mut panel_state.use_manual_bad_range, "手动指定故障区间 (MiB)");
+                ui.checkbox(&mut panel_state.use_manual_bad_range, "手动指定故障/慢速区间 (MiB)");
                 if panel_state.use_manual_bad_range {
                     ui.horizontal(|ui| {
                         ui.small("起始 MiB:");
@@ -319,9 +358,9 @@ pub fn render_repair_panel(
                 ui.add_space(8.0);
                 let has_bad = !effective_bad_ranges.is_empty();
 
-                // Action 1: Soft FTL Remap
+                // Action 1: Soft FTL Remap & NAND Charge Refresh (with optional speed check for slow blocks!)
                 let remap_btn = egui::Button::new(
-                    RichText::new("⚡ 步骤 1：定向覆写唤醒主控 FTL 重映射")
+                    RichText::new("⚡ 步骤 1：定向覆写刷新 / 唤醒主控 FTL 重映射")
                         .strong()
                         .color(Color32::WHITE),
                 )
@@ -329,11 +368,17 @@ pub fn render_repair_panel(
                 .min_size(egui::vec2(ui.available_width(), 34.0));
                 if ui
                     .add_enabled(can_execute && has_bad, remap_btn)
-                    .on_hover_text("向故障扇区写入清零+校验码并回读，若主控有内部备用好块将自动完成替换")
+                    .on_hover_text("向故障或慢速扇区覆写清零+校验码并测速回读：读干扰造成的慢区常能恢复全速，仍不达标的自动留给步骤 2 永久屏蔽")
                     .clicked()
                 {
+                    let min_good = if panel_state.include_slow_blocks {
+                        panel_state.slow_cutoff_mb_s
+                    } else {
+                        0.0
+                    };
                     action = RepairPanelAction::StartOperation(RepairOperation::SoftRemap {
                         ranges: effective_bad_ranges.clone(),
+                        min_good_mb_s: min_good,
                     });
                 }
 

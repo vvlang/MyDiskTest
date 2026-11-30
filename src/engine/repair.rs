@@ -56,8 +56,10 @@ pub struct RepairDiagnosis {
     pub severity: RepairSeverity,
     pub disk_bytes: u64,
     pub bad_ranges: Vec<ByteRange>,
+    pub slow_ranges: Vec<ByteRange>,
     pub healthy_segments: Vec<ByteRange>,
     pub total_bad_bytes: u64,
+    pub total_slow_bytes: u64,
     pub bad_block_count: usize,
     pub slow_block_count: usize,
     pub estimated_real_bytes: Option<u64>,
@@ -70,10 +72,14 @@ pub struct RepairDiagnosis {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub enum RepairOperation {
-    /// Overwrites damaged LBA ranges with zeros + verification pattern and reads back
-    /// to trigger controller FTL internal spare-block remapping.
+    /// Overwrites damaged or slow LBA ranges with zeros + verification pattern and reads back
+    /// to trigger controller FTL internal spare-block remapping or NAND charge refresh.
     SoftRemap {
         ranges: Vec<ByteRange>,
+        /// If > 0.0, blocks that verify OK but still read slower than this MB/s threshold
+        /// remain in `persistent_bad_ranges` so they can be permanently masked in Step 2!
+        #[serde(default)]
+        min_good_mb_s: f64,
     },
     /// Marks damaged byte ranges as permanent Bad Clusters in FAT32 (`0x0FFFFFF7`) or
     /// exFAT (`0xFFFFFFF7`) FAT tables so the OS never allocates them again.
@@ -153,11 +159,14 @@ pub fn analyze_repair_plan(
     snapshot: Option<&LiveTestSnapshot>,
     chip: Option<&ChipInspection>,
     margin_mb: u64,
+    include_slow_blocks: bool,
+    slow_cutoff_mb_s: f64,
 ) -> RepairDiagnosis {
     let disk_bytes = disk.physical_bytes.max(disk.total_bytes);
     let margin_bytes = margin_mb * MIB;
 
     let mut raw_bad: Vec<ByteRange> = Vec::new();
+    let mut raw_slow: Vec<ByteRange> = Vec::new();
     let mut bad_block_count = 0usize;
     let mut slow_block_count = 0usize;
     let mut estimated_real_bytes: Option<u64> = None;
@@ -174,39 +183,74 @@ pub fn analyze_repair_plan(
         }
 
         for cell in &snap.blocks {
+            let cell_end = cell
+                .offset_bytes
+                .saturating_add(cell.size_bytes.max(64 * 1024))
+                .min(disk_bytes);
             match cell.state {
                 BlockState::Bad | BlockState::Wrapped => {
                     bad_block_count += 1;
-                    let end = cell
-                        .offset_bytes
-                        .saturating_add(cell.size_bytes.max(64 * 1024))
-                        .min(disk_bytes);
-                    if end > cell.offset_bytes {
+                    if cell_end > cell.offset_bytes {
                         raw_bad.push(ByteRange {
                             start: cell.offset_bytes,
-                            end,
+                            end: cell_end,
                         });
                     }
                 }
                 BlockState::Slow => {
                     slow_block_count += 1;
+                    let meets_cutoff = slow_cutoff_mb_s <= 0.0
+                        || cell.read_mb_s <= 0.0
+                        || (cell.read_mb_s as f64) < slow_cutoff_mb_s;
+                    if meets_cutoff && cell_end > cell.offset_bytes {
+                        raw_slow.push(ByteRange {
+                            start: cell.offset_bytes,
+                            end: cell_end,
+                        });
+                    }
+                }
+                BlockState::Good => {
+                    // If user set a stricter custom slow threshold (e.g. < 15 MB/s), catch slow-ish Good blocks too!
+                    if slow_cutoff_mb_s > 0.0
+                        && cell.read_mb_s > 0.0
+                        && (cell.read_mb_s as f64) < slow_cutoff_mb_s
+                        && cell_end > cell.offset_bytes
+                    {
+                        slow_block_count += 1;
+                        raw_slow.push(ByteRange {
+                            start: cell.offset_bytes,
+                            end: cell_end,
+                        });
+                    }
                 }
                 _ => {}
             }
         }
         for bs in &snap.bad_sectors {
+            let end = bs.offset_bytes.saturating_add(64 * 1024).min(disk_bytes);
+            if end <= bs.offset_bytes {
+                continue;
+            }
             if bs.is_hard_error {
-                let end = bs.offset_bytes.saturating_add(64 * 1024).min(disk_bytes);
-                if end > bs.offset_bytes {
-                    raw_bad.push(ByteRange {
-                        start: bs.offset_bytes,
-                        end,
-                    });
-                }
+                raw_bad.push(ByteRange {
+                    start: bs.offset_bytes,
+                    end,
+                });
+            } else if slow_cutoff_mb_s <= 0.0 || bs.speed_mb_s < slow_cutoff_mb_s {
+                raw_slow.push(ByteRange {
+                    start: bs.offset_bytes,
+                    end,
+                });
             }
         }
     }
 
+    let slow_ranges = merge_ranges(raw_slow, 0);
+    let total_slow_bytes: u64 = slow_ranges.iter().map(|r| r.len()).sum();
+
+    if include_slow_blocks {
+        raw_bad.extend(slow_ranges.iter().copied());
+    }
     let bad_ranges = merge_ranges(raw_bad, 0);
     let total_bad_bytes: u64 = bad_ranges.iter().map(|r| r.len()).sum();
 
@@ -302,18 +346,42 @@ pub fn analyze_repair_plan(
             ],
         )
     } else if !bad_ranges.is_empty() {
-        (
-            RepairSeverity::RecoverableBadBlocks,
+        let mode_hint = if include_slow_blocks && !slow_ranges.is_empty() {
+            format!(
+                "已纳入 {} 处故障/慢速弱块区间（硬坏块 {} / 慢速块 {}），可执行刷新提速或永久屏蔽！",
+                bad_ranges.len(),
+                bad_block_count,
+                slow_block_count
+            )
+        } else {
             format!(
                 "发现 {} 处损坏区间（共 {} 坏块 / {} 慢速块），可通过软件逻辑层屏蔽修复！",
                 bad_ranges.len(),
                 bad_block_count,
                 slow_block_count
+            )
+        };
+        (
+            RepairSeverity::RecoverableBadBlocks,
+            mode_hint,
+            vec![
+                "第 1 步（推荐）：点击「定向覆写唤醒主控重映射 / 刷新电荷」——对慢速区尤其有效（常可将读干扰掉速块直接恢复全速），仍未达标/损坏的块会自动留给第 2 步。".to_string(),
+                "第 2 步：对刷新后仍慢速或损坏的区间，点击「FAT32 / exFAT 坏簇表精准屏蔽」将其永久标为坏簇。".to_string(),
+                "备选方案：若坏块或慢区集中在某一大段，可直接执行「坏区隔离重分区」，彻底绕开整段区域。".to_string(),
+            ],
+        )
+    } else if !slow_ranges.is_empty() {
+        (
+            RepairSeverity::RecoverableBadBlocks,
+            format!(
+                "未发现硬坏块，但检测到 {} 处慢速/弱块区域（共 {} 个慢速块，合计 {}）。",
+                slow_ranges.len(),
+                slow_block_count,
+                format_bytes(total_slow_bytes)
             ),
             vec![
-                "第 1 步（推荐）：点击「定向覆写唤醒主控重映射」，尝试触发主控 FTL 用内部备用好块替换不稳定扇区。".to_string(),
-                "第 2 步：对覆写后仍无法恢复的零散坏块，点击「FAT32 / exFAT 坏簇表精准屏蔽」将其永久标为坏簇。".to_string(),
-                "备选方案：若坏块集中在某一大段，可直接执行「坏区隔离重分区」，彻底绕开整段损坏区域。".to_string(),
+                "勾选下方「同时纳入慢速/弱块区域」即可一键对这些慢区执行定向覆写刷新（补充 NAND 电荷、恢复读写速度）！".to_string(),
+                "如果覆写刷新后依然很慢，说明该区域闪存颗粒已明显老化，可直接写入 FAT32/exFAT 坏簇屏蔽表或隔离重分区永久避开。".to_string(),
             ],
         )
     } else {
@@ -345,8 +413,10 @@ pub fn analyze_repair_plan(
         severity,
         disk_bytes,
         bad_ranges,
+        slow_ranges,
         healthy_segments,
         total_bad_bytes,
+        total_slow_bytes,
         bad_block_count,
         slow_block_count,
         estimated_real_bytes,
@@ -541,7 +611,9 @@ pub enum FatKind {
 pub struct FatVolumeLayout {
     pub kind: FatKind,
     pub partition_offset: u64,
+    #[allow(dead_code)]
     pub bytes_per_sector: u64,
+    #[allow(dead_code)]
     pub sectors_per_cluster: u64,
     pub cluster_size: u64,
     pub fat_start_offset: u64,
@@ -815,11 +887,14 @@ pub fn build_healthy_mbr(healthy_ranges: &[ByteRange], fs_type_byte: u8) -> Resu
 }
 
 /// Executes targeted overwrite + read-back verification across `ranges` to trigger
-/// controller FTL spare-block remapping. Returns `(remapped_blocks, persistent_bad_ranges)`.
+/// controller FTL spare-block remapping or NAND charge refresh.
+/// If `min_good_mb_s > 0.0`, blocks that verify OK but still read slower than `min_good_mb_s`
+/// are kept in `persistent_bad_ranges` so Step 2 can permanently mask genuinely worn slow blocks.
 pub fn execute_soft_remap<F: Fn(f32, &str)>(
     dev: &mut DirectFile,
     ranges: &[ByteRange],
     disk_bytes: u64,
+    min_good_mb_s: f64,
     is_cancelled: &dyn Fn() -> bool,
     on_progress: &F,
 ) -> (usize, Vec<ByteRange>) {
@@ -854,19 +929,26 @@ pub fn execute_soft_remap<F: Fn(f32, &str)>(
         if is_cancelled() {
             break;
         }
-        // Pass 1: zero-fill (encourages FTL erase/reallocate)
+        // Pass 1: zero-fill (encourages FTL erase/reallocate & refreshes NAND cell charge)
         let _ = dev.write_at(off, &zero_buf);
-        // Pass 2: deterministic pattern write + flush + read-back verify
+        // Pass 2: deterministic pattern write + flush + timed read-back verify
         fill_buffer(&mut pat_buf, run_id, off);
         let w_ok = dev.write_at(off, &pat_buf).is_ok() && dev.flush_to_media().is_ok();
-        let v_ok = w_ok
-            && dev.read_at(off, &mut read_buf).is_ok()
-            && verify_buffer(&read_buf, run_id, off) == VerifyStatus::Ok;
+        let t0 = Instant::now();
+        let r_ok = w_ok && dev.read_at(off, &mut read_buf).is_ok();
+        let dt = t0.elapsed().as_secs_f64().max(1e-6);
+        let read_mb_s = (REMAP_IO_SIZE as f64 / (1024.0 * 1024.0)) / dt;
+        let v_ok = r_ok && verify_buffer(&read_buf, run_id, off) == VerifyStatus::Ok;
+        let speed_ok = min_good_mb_s <= 0.0 || read_mb_s >= min_good_mb_s;
+
         // Pass 3: leave clean zeros after successful remap
-        if v_ok {
+        if v_ok && speed_ok {
             let _ = dev.write_at(off, &zero_buf);
             remapped += 1;
         } else {
+            if v_ok {
+                let _ = dev.write_at(off, &zero_buf);
+            }
             persistent.push(ByteRange {
                 start: off,
                 end: off + REMAP_IO_SIZE as u64,
@@ -877,7 +959,7 @@ pub fn execute_soft_remap<F: Fn(f32, &str)>(
             on_progress(
                 (idx + 1) as f32 / total as f32,
                 &format!(
-                    "定向覆写重映射：{}/{} 块（已恢复 {}，持续坏块 {}）",
+                    "定向覆写刷新/重映射：{}/{} 块（已恢复 {}，持续坏/慢块 {}）",
                     idx + 1,
                     chunks.len(),
                     remapped,
@@ -1318,17 +1400,29 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
 
     let start = Instant::now();
     let result = match spec.operation {
-        RepairOperation::SoftRemap { ranges } => {
+        RepairOperation::SoftRemap {
+            ranges,
+            min_good_mb_s,
+        } => {
             emit(&RepairEvent::Phase {
-                label: "正在执行坏块定向覆写与回读校验，尝试触发主控 FTL 内部重映射...".to_string(),
+                label: "正在执行定向覆写刷新与回读测速校验（唤醒主控 FTL 重映射 / 恢复慢块）...".to_string(),
             });
             emit(&RepairEvent::Log {
-                msg: format!("目标故障区间共 {} 段，准备逐 64 KiB 块定向覆写 + 校验。", ranges.len()),
+                msg: format!(
+                    "目标区间共 {} 段，逐 64 KiB 块定向覆写校验{}。",
+                    ranges.len(),
+                    if min_good_mb_s > 0.0 {
+                        format!("（回读提速达标线 ≥ {:.1} MB/s）", min_good_mb_s)
+                    } else {
+                        String::new()
+                    }
+                ),
             });
             let (remapped, persistent) = execute_soft_remap(
                 &mut dev,
                 &ranges,
                 spec.disk_bytes,
+                min_good_mb_s,
                 &|| cancel_path.exists(),
                 &|p, msg| {
                     emit(&RepairEvent::Progress { progress: p });
@@ -1343,13 +1437,13 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
 
             let summary = if persistent.is_empty() {
                 format!(
-                    "软修复完成（耗时 {:.1}s）：共 {} 个 64KiB 故障块覆写回读全部恢复正常，主控 FTL 已完成内部重映射！建议重新扫描复核。",
+                    "软修复/刷新完成（耗时 {:.1}s）：共 {} 个 64KiB 故障/慢速块覆写回读全部达标，主控已完成内部重映射或电荷刷新！建议重新扫描复核。",
                     start.elapsed().as_secs_f64(),
                     remapped
                 )
             } else {
                 format!(
-                    "重映射完成（耗时 {:.1}s）：成功恢复 {} 块，仍有 {} 段持久物理坏区无法恢复——请继续点击「FAT32/exFAT 坏簇屏蔽」或「坏区隔离重分区」将其永久屏蔽。",
+                    "刷新重映射完成（耗时 {:.1}s）：成功恢复 {} 块，仍有 {} 段持续坏块或未达标慢区——请继续点击「FAT32/exFAT 坏簇屏蔽」或「坏区隔离重分区」将其永久屏蔽。",
                     start.elapsed().as_secs_f64(),
                     remapped,
                     persistent.len()
@@ -1850,5 +1944,72 @@ mod tests {
         let c11 = u32::from_le_bytes(after[fat_off + 11 * 4..fat_off + 12 * 4].try_into().unwrap());
         assert_eq!(c10, 0xFFFF_FFF7);
         assert_eq!(c11, 0xFFFF_FFF7);
+    }
+
+    #[test]
+    fn slow_zone_toggle_includes_slow_blocks_and_isolates_them_from_healthy_segments() {
+        use crate::disk::DriveKind;
+        use crate::engine::{BlockCell, TestConfig};
+        let disk = DiskInfo {
+            name: "Test USB".to_string(),
+            mount_point: PathBuf::from("/Volumes/TEST"),
+            device_id: "disk4".to_string(),
+            raw_disk_path: Some("/dev/rdisk4".to_string()),
+            filesystem: "exFAT".to_string(),
+            total_bytes: 32 * 1024 * MIB,
+            free_bytes: 32 * 1024 * MIB,
+            physical_bytes: 32 * 1024 * MIB,
+            protocol: "USB 3.00".to_string(),
+            kind: DriveKind::RemovableUsb,
+            is_system: false,
+            is_read_only: false,
+            vendor: String::new(),
+            model: String::new(),
+            vid: None,
+            pid: None,
+            bcd_device: None,
+            scsi_vendor: None,
+            scsi_product: None,
+            scsi_rev: None,
+            serial: None,
+            link_speed: None,
+            max_power_ma: None,
+            usb_manufacturer: None,
+            usb_product: None,
+        };
+        let mut snap = LiveTestSnapshot::new(disk.clone(), TestConfig::default());
+        snap.blocks = vec![
+            BlockCell {
+                index: 0,
+                state: BlockState::Good,
+                offset_bytes: 0,
+                size_bytes: 8 * 1024 * MIB,
+                write_mb_s: 0.0,
+                read_mb_s: 120.0,
+                note: None,
+            },
+            BlockCell {
+                index: 1,
+                state: BlockState::Slow,
+                offset_bytes: 10 * 1024 * MIB,
+                size_bytes: 2 * 1024 * MIB,
+                write_mb_s: 0.0,
+                read_mb_s: 1.8,
+                note: None,
+            },
+        ];
+
+        // With include_slow_blocks=false, slow_ranges is populated but bad_ranges is empty
+        let d_off = analyze_repair_plan(&disk, Some(&snap), None, 16, false, 5.0);
+        assert!(d_off.bad_ranges.is_empty());
+        assert_eq!(d_off.slow_ranges.len(), 1);
+        assert_eq!(d_off.healthy_segments.len(), 1);
+
+        // With include_slow_blocks=true, slow zone is pulled into bad_ranges and split out of healthy_segments!
+        let d_on = analyze_repair_plan(&disk, Some(&snap), None, 16, true, 5.0);
+        assert_eq!(d_on.bad_ranges.len(), 1);
+        assert_eq!(d_on.healthy_segments.len(), 2);
+        assert!(d_on.healthy_segments[0].end <= 10 * 1024 * MIB);
+        assert!(d_on.healthy_segments[1].start >= 12 * 1024 * MIB);
     }
 }
