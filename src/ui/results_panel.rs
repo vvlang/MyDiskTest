@@ -200,9 +200,20 @@ fn kpi_tile(
         });
 }
 
-/// Renders structured benchmark metrics table (Seq 1MB, 64KB, 4K Random).
+/// Renders structured benchmark metrics table (Seq 1MB, 64KB, 4K QD1, 4K QD32)
+/// followed by the classic MyDiskTest / ATTO 4KB..4MB horizontal bar chart.
 pub fn render_benchmark_table(ui: &mut Ui, m: &BenchmarkMetrics) {
-    ui.strong("读写基准测试结果汇总");
+    use crate::engine::benchmark::format_speed;
+
+    let fmt_opt = |v: f64| -> String {
+        if v > 0.0 {
+            format_speed(v)
+        } else {
+            "—".to_string()
+        }
+    };
+
+    ui.strong("核心读写基准汇总");
     ui.add_space(6.0);
 
     egui::Frame::group(ui.style())
@@ -211,7 +222,7 @@ pub fn render_benchmark_table(ui: &mut Ui, m: &BenchmarkMetrics) {
             egui::Grid::new("benchmark_results_grid")
                 .striped(true)
                 .num_columns(4)
-                .spacing([24.0, 8.0])
+                .spacing([22.0, 8.0])
                 .show(ui, |ui| {
                     ui.strong("测试项目");
                     ui.strong("写入速度");
@@ -219,15 +230,9 @@ pub fn render_benchmark_table(ui: &mut Ui, m: &BenchmarkMetrics) {
                     ui.strong("延迟 / IOPS / 波动详情");
                     ui.end_row();
 
-                    ui.label("顺序 1MB (大文件)");
-                    ui.colored_label(
-                        Color32::from_rgb(56, 189, 248),
-                        format!("{:.2} MB/s", m.seq_write_mb_s),
-                    );
-                    ui.colored_label(
-                        Color32::from_rgb(52, 211, 153),
-                        format!("{:.2} MB/s", m.seq_read_mb_s),
-                    );
+                    ui.label("顺序 1MB (大文件持续)");
+                    ui.colored_label(Color32::from_rgb(56, 189, 248), fmt_opt(m.seq_write_mb_s));
+                    ui.colored_label(Color32::from_rgb(52, 211, 153), fmt_opt(m.seq_read_mb_s));
                     ui.small(format!(
                         "写 {:.1}~{:.1} MB/s | 读 {:.1}~{:.1} MB/s",
                         m.seq_write_min_mb_s,
@@ -237,26 +242,26 @@ pub fn render_benchmark_table(ui: &mut Ui, m: &BenchmarkMetrics) {
                     ));
                     ui.end_row();
 
-                    ui.label("64KB 中小块");
+                    ui.label("64KB 中小块 (文档/照片)");
                     ui.colored_label(
                         Color32::from_rgb(56, 189, 248),
-                        format!("{:.2} MB/s", m.block64k_write_mb_s),
+                        fmt_opt(m.block64k_write_mb_s),
                     );
                     ui.colored_label(
                         Color32::from_rgb(52, 211, 153),
-                        format!("{:.2} MB/s", m.block64k_read_mb_s),
+                        fmt_opt(m.block64k_read_mb_s),
                     );
-                    ui.small("日常照片/文档传输参考");
+                    ui.small("来自 64KB 梯级无缓冲实测");
                     ui.end_row();
 
-                    ui.label("4K 随机 (QD1)");
+                    ui.label("4K 随机 (QD1 单队列)");
                     ui.colored_label(
                         Color32::from_rgb(56, 189, 248),
-                        format!("{:.2} MB/s", m.rand4k_write_mb_s),
+                        fmt_opt(m.rand4k_write_mb_s),
                     );
                     ui.colored_label(
                         Color32::from_rgb(52, 211, 153),
-                        format!("{:.2} MB/s", m.rand4k_read_mb_s),
+                        fmt_opt(m.rand4k_read_mb_s),
                     );
                     ui.small(format!(
                         "写 {:.0} IOPS ({:.2} ms) | 读 {:.0} IOPS ({:.2} ms)",
@@ -266,7 +271,125 @@ pub fn render_benchmark_table(ui: &mut Ui, m: &BenchmarkMetrics) {
                         m.rand4k_read_lat_ms
                     ));
                     ui.end_row();
+
+                    ui.label("4K 随机 (QD32 高并发)");
+                    ui.colored_label(
+                        Color32::from_rgb(56, 189, 248),
+                        fmt_opt(m.rand4k_qd32_write_mb_s),
+                    );
+                    ui.colored_label(
+                        Color32::from_rgb(52, 211, 153),
+                        fmt_opt(m.rand4k_qd32_read_mb_s),
+                    );
+                    ui.small(format!(
+                        "写 {:.0} IOPS ({:.2} ms) | 读 {:.0} IOPS ({:.2} ms)",
+                        m.rand4k_qd32_write_iops,
+                        m.rand4k_qd32_write_lat_ms,
+                        m.rand4k_qd32_read_iops,
+                        m.rand4k_qd32_read_lat_ms
+                    ));
+                    ui.end_row();
                 });
+        });
+
+    if !m.block_ladder.is_empty() {
+        ui.add_space(12.0);
+        render_block_ladder_chart(ui, m);
+    }
+}
+
+/// Renders classic MyDiskTest / ATTO Disk Benchmark 4 KB .. 4 MB horizontal bar chart.
+fn render_block_ladder_chart(ui: &mut Ui, m: &BenchmarkMetrics) {
+    use crate::engine::benchmark::format_speed;
+
+    let dark = ui.visuals().dark_mode;
+    let write_color = Color32::from_rgb(56, 189, 248);
+    let read_color = Color32::from_rgb(52, 211, 153);
+    let track_bg = if dark {
+        Color32::from_rgb(30, 36, 46)
+    } else {
+        Color32::from_rgb(232, 238, 246)
+    };
+
+    ui.horizontal(|ui| {
+        ui.strong("多档位数据包梯级测速（4 KB ~ 4 MB，经典 ATTO / MyDiskTest 风格）");
+        ui.add_space(10.0);
+        ui.colored_label(write_color, "■ 写入");
+        ui.colored_label(read_color, "■ 读取");
+    });
+    ui.add_space(6.0);
+
+    let max_speed = m
+        .block_ladder
+        .iter()
+        .map(|r| r.write_mb_s.max(r.read_mb_s))
+        .fold(1.0_f64, f64::max);
+
+    egui::Frame::group(ui.style())
+        .inner_margin(10.0)
+        .show(ui, |ui| {
+            let total_w = ui.available_width().max(320.0);
+            let label_w = 54.0_f32;
+            let text_w = 215.0_f32;
+            let bar_w = (total_w - label_w - text_w - 24.0_f32).max(100.0_f32);
+            let row_h = 22.0_f32;
+
+            for row in &m.block_ladder {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [label_w, row_h],
+                        egui::Label::new(RichText::new(&row.label).monospace().strong()),
+                    );
+
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(bar_w, row_h), egui::Sense::hover());
+                    let painter = ui.painter();
+
+                    let top_bar = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x, rect.min.y + 3.0_f32),
+                        egui::vec2(bar_w, 7.0_f32),
+                    );
+                    let bot_bar = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x, rect.min.y + 12.0_f32),
+                        egui::vec2(bar_w, 7.0_f32),
+                    );
+                    painter.rect_filled(top_bar, CornerRadius::same(2), track_bg);
+                    painter.rect_filled(bot_bar, CornerRadius::same(2), track_bg);
+
+                    if row.tested {
+                        let w_frac = (row.write_mb_s / max_speed).clamp(0.0, 1.0) as f32;
+                        let r_frac = (row.read_mb_s / max_speed).clamp(0.0, 1.0) as f32;
+                        if w_frac > 0.0 {
+                            let fill = egui::Rect::from_min_size(
+                                top_bar.min,
+                                egui::vec2((bar_w * w_frac).max(2.0_f32), 7.0_f32),
+                            );
+                            painter.rect_filled(fill, CornerRadius::same(2), write_color);
+                        }
+                        if r_frac > 0.0 {
+                            let fill = egui::Rect::from_min_size(
+                                bot_bar.min,
+                                egui::vec2((bar_w * r_frac).max(2.0_f32), 7.0_f32),
+                            );
+                            painter.rect_filled(fill, CornerRadius::same(2), read_color);
+                        }
+                    }
+
+                    let val_text = if row.tested {
+                        format!(
+                            "写 {:>10} | 读 {:>10}",
+                            format_speed(row.write_mb_s),
+                            format_speed(row.read_mb_s)
+                        )
+                    } else {
+                        "等待测试...".to_string()
+                    };
+                    ui.add_sized(
+                        [text_w, row_h],
+                        egui::Label::new(RichText::new(val_text).monospace().small()),
+                    );
+                });
+            }
         });
 }
 

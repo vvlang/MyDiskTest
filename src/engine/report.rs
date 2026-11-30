@@ -133,6 +133,32 @@ pub fn format_markdown_report(snap: &LiveTestSnapshot) -> String {
             b.rand4k_read_iops,
             b.rand4k_read_lat_ms
         ));
+        if b.rand4k_qd32_write_iops > 0.0 || b.rand4k_qd32_read_iops > 0.0 {
+            out.push_str(&format!(
+                "| 4K 随机 (QD32) | {:.2} MB/s | {:.2} MB/s | 写 {:.0} IOPS ({:.2}ms) / 读 {:.0} IOPS ({:.2}ms) |\n",
+                b.rand4k_qd32_write_mb_s,
+                b.rand4k_qd32_read_mb_s,
+                b.rand4k_qd32_write_iops,
+                b.rand4k_qd32_write_lat_ms,
+                b.rand4k_qd32_read_iops,
+                b.rand4k_qd32_read_lat_ms
+            ));
+        }
+        if !b.block_ladder.is_empty() {
+            out.push_str("\n### 多档位数据包梯级读写（4KB ~ 4MB）\n\n");
+            out.push_str("| 数据包大小 | 写入速度 | 读取速度 |\n");
+            out.push_str("| :---: | ---: | ---: |\n");
+            for row in &b.block_ladder {
+                if row.tested {
+                    out.push_str(&format!(
+                        "| {} | {} | {} |\n",
+                        row.label,
+                        crate::engine::benchmark::format_speed(row.write_mb_s),
+                        crate::engine::benchmark::format_speed(row.read_mb_s)
+                    ));
+                }
+            }
+        }
     }
 
     if !snap.aging_records.is_empty() {

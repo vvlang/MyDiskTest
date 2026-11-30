@@ -48,7 +48,7 @@ impl TestMode {
                 "复刻 HD Tune Pro 经典纯只读表面坏道扫描（零写入、绝对不破坏数据）：支持完整扫描与快速扫描、自定义起止 GB 区间、高密度坏道方格图与精确 LBA 坏道坐标定位。"
             }
             TestMode::Benchmark => {
-                "测量顺序 1MB 读写、64KB 中小块读写与 4K 随机读写（IOPS / 延迟），并绘制实时速度波动曲线以识别掉速。"
+                "测量 1MB 持续读写掉速曲线、4KB~4MB 经典多档位数据包梯级读写（ATTO / MyDiskTest 风格）以及 4K 随机 QD1 / QD32 高并发 IOPS 与延迟。"
             }
             TestMode::Aging => {
                 "对存储设备执行多轮循环无缓冲读写校验，持续压测闪存颗粒、主控稳定性与发热掉速幅度。"
@@ -90,6 +90,16 @@ pub struct SpeedSample {
     pub mb_per_sec: f64,
 }
 
+/// One transfer-size tier in the classic MyDiskTest / ATTO block-size benchmark ladder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BlockSizeBenchRow {
+    pub block_bytes: usize,
+    pub label: String,
+    pub write_mb_s: f64,
+    pub read_mb_s: f64,
+    pub tested: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BenchmarkMetrics {
     pub seq_write_mb_s: f64,
@@ -106,6 +116,20 @@ pub struct BenchmarkMetrics {
     pub rand4k_read_mb_s: f64,
     pub rand4k_read_iops: f64,
     pub rand4k_read_lat_ms: f64,
+    #[serde(default)]
+    pub rand4k_qd32_write_mb_s: f64,
+    #[serde(default)]
+    pub rand4k_qd32_write_iops: f64,
+    #[serde(default)]
+    pub rand4k_qd32_write_lat_ms: f64,
+    #[serde(default)]
+    pub rand4k_qd32_read_mb_s: f64,
+    #[serde(default)]
+    pub rand4k_qd32_read_iops: f64,
+    #[serde(default)]
+    pub rand4k_qd32_read_lat_ms: f64,
+    #[serde(default)]
+    pub block_ladder: Vec<BlockSizeBenchRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,7 +530,14 @@ mod tests {
         );
         assert!(snap.benchmark.seq_write_mb_s > 0.0);
         assert!(snap.benchmark.seq_read_mb_s > 0.0);
+        assert!(snap.benchmark.block64k_write_mb_s > 0.0);
+        assert!(snap.benchmark.block64k_read_mb_s > 0.0);
+        assert!(snap.benchmark.rand4k_write_iops > 0.0);
         assert!(snap.benchmark.rand4k_read_iops > 0.0);
+        assert!(snap.benchmark.rand4k_qd32_write_iops > 0.0);
+        assert!(snap.benchmark.rand4k_qd32_read_iops > 0.0);
+        assert_eq!(snap.benchmark.block_ladder.len(), 11);
+        assert!(snap.benchmark.block_ladder.iter().all(|r| r.tested && r.write_mb_s > 0.0 && r.read_mb_s > 0.0));
     }
 
     #[test]
