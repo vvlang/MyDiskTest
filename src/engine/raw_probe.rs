@@ -12,7 +12,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const PROBE_BLOCK_SIZE: usize = 64 * 1024; // 64 KiB (16 x 4KB aligned sectors)
-const SAFE_START_OFFSET: u64 = 32 * 1024 * 1024; // Skip first 32 MiB (MBR/GPT/EFI/FAT/exFAT headers)
+const SAFE_START_OFFSET: u64 = 64 * 1024 * 1024; // Skip first 64 MiB (MBR/GPT/EFI/FAT1+2/exFAT bitmap & root dir)
 const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,8 +108,9 @@ pub fn run_raw_lba_probe(ctx: &EngineContext, disk: &DiskInfo, config: &TestConf
         num_probes,
         format_bytes((num_probes as u64) * (PROBE_BLOCK_SIZE as u64) * 4)
     ));
-    ctx.log("安全机制：跳过前 32 MiB 分区表与文件系统元数据区，写前完整备份并在测后逆序无损还原，测试期间磁盘会短暂卸载并在完成后自动重新挂载。");
+    ctx.log("安全机制：跳过前 64 MiB 分区表与文件系统元数据区，必须获取独占卷锁且写前完整备份、测后逆序还原校验，测试期间磁盘会短暂卸载并在完成后自动重新挂载。");
 
+    let mount_hint = disk.mount_point.to_string_lossy().to_string();
     let mut child = match spawn_elevated_worker(
         &exe_path,
         raw_path,
@@ -118,6 +119,7 @@ pub fn run_raw_lba_probe(ctx: &EngineContext, disk: &DiskInfo, config: &TestConf
         config.slow_threshold_mb_s,
         &status_file,
         &cancel_file,
+        &mount_hint,
     ) {
         Ok(c) => c,
         Err(e) => {
@@ -308,12 +310,13 @@ fn spawn_elevated_worker(
     slow_threshold: f64,
     status_file: &Path,
     cancel_file: &Path,
+    mount_hint: &str,
 ) -> Result<std::process::Child, String> {
     let sh_quote = |s: &str| -> String {
         format!("'{}'", s.replace('\'', "'\\''"))
     };
     let inner_cmd = format!(
-        "{} --raw-probe-worker {} {} {} {:.2} {} {}",
+        "{} --raw-probe-worker {} {} {} {:.2} {} {} {}",
         sh_quote(&exe_path.to_string_lossy()),
         sh_quote(raw_path),
         disk_bytes,
@@ -321,6 +324,7 @@ fn spawn_elevated_worker(
         slow_threshold,
         sh_quote(&status_file.to_string_lossy()),
         sh_quote(&cancel_file.to_string_lossy()),
+        sh_quote(mount_hint),
     );
     let escaped_for_as = inner_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!(
@@ -343,18 +347,21 @@ fn spawn_elevated_worker(
     slow_threshold: f64,
     status_file: &Path,
     cancel_file: &Path,
+    mount_hint: &str,
 ) -> Result<std::process::Child, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+    let clean_mount = mount_hint.trim_end_matches('\\');
     let args_str = format!(
-        "--raw-probe-worker \"{}\" {} {} {:.2} \"{}\" \"{}\"",
+        "--raw-probe-worker \"{}\" {} {} {:.2} \"{}\" \"{}\" \"{}\"",
         raw_path,
         disk_bytes,
         num_probes,
         slow_threshold,
         status_file.display(),
-        cancel_file.display()
+        cancel_file.display(),
+        clean_mount
     );
 
     let ps = format!(
@@ -379,6 +386,7 @@ fn spawn_elevated_worker(
     slow_threshold: f64,
     status_file: &Path,
     cancel_file: &Path,
+    mount_hint: &str,
 ) -> Result<std::process::Child, String> {
     Command::new(exe_path)
         .args([
@@ -389,6 +397,7 @@ fn spawn_elevated_worker(
             &format!("{:.2}", slow_threshold),
             &status_file.to_string_lossy(),
             &cancel_file.to_string_lossy(),
+            mount_hint,
         ])
         .spawn()
         .map_err(|e| format!("启动底层探针进程失败: {}", e))
@@ -406,6 +415,8 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     let slow_threshold: f64 = args[3].parse().unwrap_or(5.0);
     let status_path = PathBuf::from(&args[4]);
     let cancel_path = PathBuf::from(&args[5]);
+    #[cfg(target_os = "windows")]
+    let mount_hint: Option<&str> = args.get(6).map(|s| s.as_str()).filter(|s| !s.is_empty());
 
     let emit = |ev: &ProbeEvent| {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&status_path) {
@@ -468,23 +479,39 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
         RemountGuard { bsd_whole }
     };
 
-    // Windows: lock & dismount all mounted volumes on \\.\PhysicalDriveN so Windows Vista+
-    // raw-disk write protection allows sector writes (and automatically restores mounts on drop)!
+    // Windows: REQUIRE strict exclusive FSCTL_LOCK_VOLUME + FSCTL_DISMOUNT_VOLUME on ALL mounted
+    // volumes of \\.\PhysicalDriveN! If ANY volume cannot be exclusively locked (e.g., Explorer
+    // holds it open), ABORT before touching a single sector so Windows can never auto-remount
+    // mid-probe and corrupt the filesystem (os error 1392)!
     #[cfg(target_os = "windows")]
     let _win_lock_guard = {
         emit(&ProbeEvent::Phase {
             label: format!(
-                "阶段 1/5：临时锁定并卸载 {} 上的挂载卷以获取独占底层读写权限...",
+                "阶段 1/5：正在独占锁定并卸载 {} 上的挂载卷以保障无损读写...",
                 raw_path
             ),
         });
-        let guard = crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
+        match crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
             raw_path,
-        );
-        emit(&ProbeEvent::Log {
-            msg: guard.summary(),
-        });
-        guard
+            mount_hint,
+            true,
+        ) {
+            Ok(guard) => {
+                emit(&ProbeEvent::Log {
+                    msg: guard.summary(),
+                });
+                guard
+            }
+            Err(err_msg) => {
+                emit(&ProbeEvent::Log {
+                    msg: format!("🛑 {}", err_msg),
+                });
+                emit(&ProbeEvent::Done {
+                    verdict: Verdict::Failed { error: err_msg },
+                });
+                return 0;
+            }
+        }
     };
 
     let offsets = build_probe_offsets(disk_bytes, num_probes);
@@ -572,6 +599,17 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                 },
             });
             return 0;
+        }
+        if backups[i].is_none() {
+            // Safety guard: NEVER overwrite a sector whose original contents failed to back up!
+            write_fail_count += 1;
+            emit(&ProbeEvent::Log {
+                msg: format!(
+                    "⚠️ 偏移 {} 原始扇区备份失败，为保护数据跳过写入",
+                    format_bytes(off)
+                ),
+            });
+            continue;
         }
         fill_buffer(&mut wbuf, run_id, off);
         let t0 = Instant::now();
@@ -859,7 +897,7 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     }
 
     // ---- Phase 4: Reverse-Order Lossless Restore (ALWAYS!) ----
-    restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
+    let restore_failures = restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
     drop(dev);
 
     // Explicitly remount / unlock before reporting Done so user sees disk mounted immediately!
@@ -867,6 +905,15 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     drop(_remount_guard);
     #[cfg(target_os = "windows")]
     drop(_win_lock_guard);
+
+    let restore_note = if restore_failures > 0 {
+        format!(
+            " ⚠️ 注意：有 {} 个原始扇区还原失败，请先执行 chkdsk / 磁盘急救再继续读写！",
+            restore_failures
+        )
+    } else {
+        "原始扇区已 100% 无损还原。".to_string()
+    };
 
     let verdict = if is_fake {
         let reason = if !wrap_reason.is_empty() {
@@ -890,21 +937,23 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
             bad_count,
             slow_count,
             summary: format!(
-                "底层快速探测完成（覆盖全盘 {}）：正常 {} 块，慢速 {} 块，损坏 {} 块。建议运行「全盘完整性校验」进一步排查。",
+                "底层快速探测完成（覆盖全盘 {}）：正常 {} 块，慢速 {} 块，损坏 {} 块。{}建议运行「全盘完整性校验」进一步排查。",
                 format_bytes_decimal(disk_bytes),
                 good_count,
                 slow_count,
-                bad_count
+                bad_count,
+                restore_note
             ),
         }
     } else {
         Verdict::Healthy {
             verified_bytes: disk_bytes,
             summary: format!(
-                "极速底层 LBA 扩容检测通过！全盘 {} 共 {} 个跨区探针校验 100% 一致，未发现扩容回绕或黑洞区（慢速区 {} 个），原始扇区已无损还原。",
+                "极速底层 LBA 扩容检测通过！全盘 {} 共 {} 个跨区探针校验 100% 一致，未发现扩容回绕或黑洞区（慢速区 {} 个），{}",
                 format_bytes_decimal(disk_bytes),
                 good_count + slow_count,
-                slow_count
+                slow_count,
+                restore_note
             ),
         }
     };
@@ -919,22 +968,65 @@ fn restore_backups<F: Fn(&ProbeEvent)>(
     backups: &[Option<Vec<u8>>],
     wrote_indices: &[usize],
     emit: &F,
-) {
+) -> usize {
     emit(&ProbeEvent::Phase {
         label: "阶段 5/5：逆序无损还原原始扇区数据并重新挂载磁盘...".to_string(),
     });
     let mut aligned = AlignedBuffer::new(PROBE_BLOCK_SIZE);
+    let mut restored_ok = 0usize;
+    let mut restore_failed = 0usize;
     // Reverse order: high LBAs first, low LBAs LAST so real data on genuine flash is never clobbered!
     for &idx in wrote_indices.iter().rev() {
         if let Some(ref orig) = backups[idx] {
             aligned.as_mut_slice().copy_from_slice(orig);
-            let _ = dev.write_at(offsets[idx], &aligned);
+            let mut ok = false;
+            let mut last_err = None;
+            for attempt in 0..3 {
+                match dev.write_at(offsets[idx], &aligned) {
+                    Ok(()) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 2 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+            if ok {
+                restored_ok += 1;
+            } else {
+                restore_failed += 1;
+                if restore_failed <= 5 {
+                    emit(&ProbeEvent::Log {
+                        msg: format!(
+                            "⚠️ 警告：偏移 {} 原始扇区还原失败: {}",
+                            format_bytes(offsets[idx]),
+                            last_err
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "未知错误".to_string())
+                        ),
+                    });
+                }
+            }
         }
     }
     let _ = dev.flush_to_media();
-    emit(&ProbeEvent::Log {
-        msg: format!("已完成 {} 个探测点原始数据逆序无损还原。", wrote_indices.len()),
-    });
+    if restore_failed == 0 {
+        emit(&ProbeEvent::Log {
+            msg: format!("已完成全部 {} 个探测点原始数据逆序无损还原。", restored_ok),
+        });
+    } else {
+        emit(&ProbeEvent::Log {
+            msg: format!(
+                "⚠️ 原始扇区还原完成：成功 {} / 失败 {}（建议随后在系统下运行磁盘检查 chkdsk / 急救）。",
+                restored_ok, restore_failed
+            ),
+        });
+    }
+    restore_failed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

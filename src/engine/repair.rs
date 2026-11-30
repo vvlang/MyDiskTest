@@ -1384,19 +1384,38 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
 
     #[cfg(target_os = "windows")]
     let _win_lock = {
+        let require_exclusive = !matches!(spec.operation, RepairOperation::RepartitionHealthy { .. });
         emit(&RepairEvent::Phase {
             label: format!(
                 "正在锁定并卸载 {} 上的所有挂载卷以便执行底层扇区维修...",
                 spec.raw_disk_path
             ),
         });
-        let guard = crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
+        match crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
             &spec.raw_disk_path,
-        );
-        emit(&RepairEvent::Log {
-            msg: guard.summary(),
-        });
-        guard
+            Some(&spec.mount_point),
+            require_exclusive,
+        ) {
+            Ok(guard) => {
+                emit(&RepairEvent::Log {
+                    msg: guard.summary(),
+                });
+                guard
+            }
+            Err(err_msg) => {
+                emit(&RepairEvent::Log {
+                    msg: format!("🛑 {}", err_msg),
+                });
+                emit(&RepairEvent::Done {
+                    success: false,
+                    summary: err_msg,
+                    remapped_count: 0,
+                    persistent_bad_ranges: Vec::new(),
+                    masked_clusters: 0,
+                });
+                return 0;
+            }
+        }
     };
 
     let mut dev = match DirectFile::open_rw(Path::new(&spec.raw_disk_path)) {

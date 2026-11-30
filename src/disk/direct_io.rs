@@ -331,7 +331,21 @@ struct LockedWinVolume {
 
 #[cfg(target_os = "windows")]
 impl WinDiskVolumeGuard {
-    pub fn lock_and_dismount_physical_disk(raw_disk_path: &str) -> Self {
+    /// Locks and dismounts ALL mounted volumes residing on `raw_disk_path` (`\\.\PhysicalDriveN`).
+    ///
+    /// When `require_exclusive_lock` is `true` (MANDATORY for lossless raw probing and in-place
+    /// FAT/FTL repair):
+    /// - Every matched volume MUST successfully acquire `FSCTL_LOCK_VOLUME` before
+    ///   `FSCTL_DISMOUNT_VOLUME` is sent.
+    /// - If ANY volume cannot be exclusively locked (e.g., Windows Explorer, antivirus, or another
+    ///   app holds an open handle on the USB drive), this method aborts WITHOUT dismounting or
+    ///   writing a single sector, preventing Windows from auto-remounting mid-probe and corrupting
+    ///   the filesystem (`ERROR_FILE_CORRUPT`, os error 1392)!
+    pub fn lock_and_dismount_physical_disk(
+        raw_disk_path: &str,
+        mount_hint: Option<&str>,
+        require_exclusive_lock: bool,
+    ) -> Result<Self, String> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use std::time::Duration;
@@ -358,11 +372,11 @@ impl WinDiskVolumeGuard {
         }
 
         let Some(target_disk_num) = parse_physical_drive_number(raw_disk_path) else {
-            return Self { volumes: Vec::new() };
+            return Err(format!("无法解析目标物理磁盘编号: {}", raw_disk_path));
         };
         // Hard safety guard: never lock/dismount PhysicalDrive0!
         if target_disk_num == 0 {
-            return Self { volumes: Vec::new() };
+            return Err("安全拦截：禁止锁定或卸载 PhysicalDrive0！".to_string());
         }
 
         let sys_drive_letter = std::env::var("SystemDrive")
@@ -372,7 +386,7 @@ impl WinDiskVolumeGuard {
             .unwrap_or('C');
         // Never lock/dismount the physical disk hosting the OS SystemDrive (even if not PhysicalDrive0)!
         if win_volume_belongs_to_disk(&format!(r"\\.\{}:", sys_drive_letter), target_disk_num) {
-            return Self { volumes: Vec::new() };
+            return Err("安全拦截：目标物理磁盘承载系统启动卷，禁止锁定或底层写入！".to_string());
         }
 
         // 1. Discover ALL volumes on target_disk_num via FindFirstVolumeW/FindNextVolumeW
@@ -421,19 +435,45 @@ impl WinDiskVolumeGuard {
             }
         }
 
-        let mut locked_vols = Vec::new();
+        // 3. Final fallback: if still empty and caller provided a drive-letter mount hint (e.g. "D:\"),
+        //    explicitly include \\.\D: so we never miss a mounted volume on quirky USB drivers!
+        if matched_paths.is_empty() {
+            if let Some(mp) = mount_hint {
+                if mp.len() >= 2 && mp.as_bytes()[1] == b':' {
+                    let letter = mp.as_bytes()[0].to_ascii_uppercase() as char;
+                    if !letter.eq_ignore_ascii_case(&sys_drive_letter) {
+                        matched_paths.push((format!(r"\\.\{}:", letter), format!("{}:", letter)));
+                    }
+                }
+            }
+        }
+
+        let mut guard = Self {
+            volumes: Vec::new(),
+        };
+
         for (vol_path, label) in matched_paths {
-            let Ok(file) = OpenOptions::new()
+            let file = match OpenOptions::new()
                 .read(true)
                 .write(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                 .open(&vol_path)
-            else {
-                continue;
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    if require_exclusive_lock {
+                        return Err(format!(
+                            "无法打开目标盘卷 {} 以获取独占锁（{}）。为防止文件系统损坏，已安全中止底层写入！请关闭占用该 U 盘的窗口/程序后重试，或改用免卸载安全文件模式。",
+                            label, e
+                        ));
+                    }
+                    continue;
+                }
             };
             let handle = file.as_raw_handle();
             let mut locked = false;
-            for attempt in 0..5 {
+            let mut last_lock_err = std::io::Error::last_os_error();
+            for attempt in 0..8 {
                 let mut ret: u32 = 0;
                 let ok = unsafe {
                     DeviceIoControl(
@@ -451,14 +491,24 @@ impl WinDiskVolumeGuard {
                     locked = true;
                     break;
                 }
-                if attempt < 4 {
-                    std::thread::sleep(Duration::from_millis(80));
+                last_lock_err = std::io::Error::last_os_error();
+                if attempt < 7 {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
 
-            // Always send FSCTL_DISMOUNT_VOLUME: even if FSCTL_LOCK_VOLUME returned busy
-            // (e.g., Explorer had a handle open), dismount invalidates cached handles and
-            // allows raw writes to \\.\PhysicalDriveN while this volume handle stays open.
+            if require_exclusive_lock && !locked {
+                // CRITICAL SAFETY: NEVER call FSCTL_DISMOUNT_VOLUME without an active FSCTL_LOCK_VOLUME
+                // during lossless probing! Otherwise Windows can auto-remount the volume mid-probe,
+                // blocking backup restoration and corrupting the filesystem (os error 1392)!
+                return Err(format!(
+                    "无法独占锁定目标盘卷 {}（{}）——资源管理器、杀毒软件或其他程序正在占用该 U 盘。\n\
+                    为防止文件系统损坏，已安全中止底层探测（未写入任何扇区）！\n\
+                    请先关闭打开该 U 盘的文件夹窗口后重试，或取消勾选「⚡ 极速底层 LBA 探针」改用免卸载安全文件模式。",
+                    label, last_lock_err
+                ));
+            }
+
             let mut ret: u32 = 0;
             let dismounted = unsafe {
                 DeviceIoControl(
@@ -472,8 +522,15 @@ impl WinDiskVolumeGuard {
                     std::ptr::null_mut(),
                 ) != 0
             };
+            if require_exclusive_lock && !dismounted {
+                let dismount_err = std::io::Error::last_os_error();
+                return Err(format!(
+                    "无法卸载目标盘卷 {}（{}）。为防止文件系统损坏，已安全中止底层探测（未写入任何扇区）！",
+                    label, dismount_err
+                ));
+            }
 
-            locked_vols.push(LockedWinVolume {
+            guard.volumes.push(LockedWinVolume {
                 file,
                 locked,
                 dismounted,
@@ -481,9 +538,7 @@ impl WinDiskVolumeGuard {
             });
         }
 
-        Self {
-            volumes: locked_vols,
-        }
+        Ok(guard)
     }
 
     #[allow(dead_code)]
