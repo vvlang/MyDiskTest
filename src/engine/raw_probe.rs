@@ -468,6 +468,25 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
         RemountGuard { bsd_whole }
     };
 
+    // Windows: lock & dismount all mounted volumes on \\.\PhysicalDriveN so Windows Vista+
+    // raw-disk write protection allows sector writes (and automatically restores mounts on drop)!
+    #[cfg(target_os = "windows")]
+    let _win_lock_guard = {
+        emit(&ProbeEvent::Phase {
+            label: format!(
+                "阶段 1/5：临时锁定并卸载 {} 上的挂载卷以获取独占底层读写权限...",
+                raw_path
+            ),
+        });
+        let guard = crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
+            raw_path,
+        );
+        emit(&ProbeEvent::Log {
+            msg: guard.summary(),
+        });
+        guard
+    };
+
     let offsets = build_probe_offsets(disk_bytes, num_probes);
     emit(&ProbeEvent::Init {
         disk_bytes,
@@ -535,10 +554,18 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     let mut total_written = 0u64;
     let write_start = Instant::now();
     let mut wrote_indices = Vec::with_capacity(count);
+    let mut wrote_ok = vec![false; count];
+    let mut write_fail_count = 0usize;
+    let mut first_write_error: Option<String> = None;
 
     for (i, &off) in offsets.iter().enumerate() {
         if cancel_path.exists() {
             restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
+            drop(dev);
+            #[cfg(target_os = "macos")]
+            drop(_remount_guard);
+            #[cfg(target_os = "windows")]
+            drop(_win_lock_guard);
             emit(&ProbeEvent::Done {
                 verdict: Verdict::Cancelled {
                     summary: "已取消探测，所有已触碰扇区均已逆序无损还原并重新挂载。".to_string(),
@@ -554,6 +581,7 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
 
         match res {
             Ok(()) => {
+                wrote_ok[i] = true;
                 wrote_indices.push(i);
                 total_written += PROBE_BLOCK_SIZE as u64;
                 let avg_w = (total_written as f64 / (1024.0 * 1024.0))
@@ -578,6 +606,10 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                 });
             }
             Err(e) => {
+                write_fail_count += 1;
+                if first_write_error.is_none() {
+                    first_write_error = Some(e.to_string());
+                }
                 emit(&ProbeEvent::Log {
                     msg: format!("偏移 {} 写入失败: {}", format_bytes(off), e),
                 });
@@ -596,30 +628,85 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                     curve_read: None,
                     note: Some(format!("写入失败: {}", e)),
                 });
+
+                // Fail-fast if the OS denies raw writes (e.g. volume locked by another app or
+                // hardware write-protect enabled) — NEVER fall through and misread untouched
+                // 0x00/0xFF disk sectors as a fake-capacity black hole!
+                if wrote_indices.is_empty() && write_fail_count >= 3 {
+                    let err_detail = first_write_error
+                        .clone()
+                        .unwrap_or_else(|| e.to_string());
+                    drop(dev);
+                    #[cfg(target_os = "macos")]
+                    drop(_remount_guard);
+                    #[cfg(target_os = "windows")]
+                    drop(_win_lock_guard);
+                    emit(&ProbeEvent::Done {
+                        verdict: Verdict::Failed {
+                            error: format!(
+                                "底层扇区写入被拒绝或失败（{}），测试已自动中止以防误判。\n\
+                                常见原因：1）资源管理器/杀毒软件等程序正占用该 U 盘；2）设备开启了物理写保护或只读模式。\n\
+                                建议关闭占用该盘的窗口后重试，或取消勾选「⚡ 极速底层 LBA 探针」改用免卸载安全文件模式。",
+                                err_detail
+                            ),
+                        },
+                    });
+                    return 0;
+                }
             }
         }
     }
     let _ = dev.flush_to_media();
 
-    // ---- Phase 3: Read back every probe in order to catch wrap-around & black-hole ----
+    if wrote_indices.is_empty() || write_fail_count > count / 2 {
+        let err_detail = first_write_error
+            .unwrap_or_else(|| "多数扇区写入失败".to_string());
+        if !wrote_indices.is_empty() {
+            restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
+        }
+        drop(dev);
+        #[cfg(target_os = "macos")]
+        drop(_remount_guard);
+        #[cfg(target_os = "windows")]
+        drop(_win_lock_guard);
+        emit(&ProbeEvent::Done {
+            verdict: Verdict::Failed {
+                error: format!(
+                    "底层写入失败过多（{}/{} 失败，首个错误：{}），可能因磁盘被占用、掉盘或硬件写保护导致，未判定为扩容盘。请关闭占用该盘的程序后重试，或改用安全文件模式。",
+                    write_fail_count, count, err_detail
+                ),
+            },
+        });
+        return 0;
+    }
+
+    // ---- Phase 3: Read back every WRITTEN probe in order to catch wrap-around & black-hole ----
     emit(&ProbeEvent::Phase {
-        label: format!("阶段 4/5：直读回校全部 {} 个探针并定位真实容量...", count),
+        label: format!(
+            "阶段 4/5：直读回校已写入的 {} 个探针并定位真实容量...",
+            wrote_indices.len()
+        ),
     });
     let mut total_verified = 0u64;
     let read_start = Instant::now();
     let mut good_count = 0usize;
     let mut slow_count = 0usize;
-    let mut bad_count = 0usize;
+    let mut bad_count = write_fail_count;
     let mut wrapped_count = 0usize;
-    let mut zero_or_ff_count = 0usize;
     let mut first_bad_offset: Option<u64> = None;
     let mut first_wrap_diff: Option<u64> = None;
     let mut last_good_offset: u64 = 0;
     let mut wrap_reason = String::new();
+    let mut outcomes = vec![ProbeOutcome::Unwritten; count];
 
     for (i, &off) in offsets.iter().enumerate() {
         if cancel_path.exists() {
             restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
+            drop(dev);
+            #[cfg(target_os = "macos")]
+            drop(_remount_guard);
+            #[cfg(target_os = "windows")]
+            drop(_win_lock_guard);
             emit(&ProbeEvent::Done {
                 verdict: Verdict::Cancelled {
                     summary: "已取消探测，所有扇区均已逆序无损还原并重新挂载。".to_string(),
@@ -627,6 +714,11 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
             });
             return 0;
         }
+        if !wrote_ok[i] {
+            // Never read back unwritten sectors: untouched 0x00/0xFF space is NOT a fake black hole!
+            continue;
+        }
+
         let t0 = Instant::now();
         let res = dev.read_at(off, &mut rbuf);
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -642,9 +734,11 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                         }
                         if mb_s < slow_threshold {
                             slow_count += 1;
+                            outcomes[i] = ProbeOutcome::Slow;
                             (BlockState::Slow, Some(format!("校验通过，读取偏慢 ({:.1} MB/s)", mb_s)))
                         } else {
                             good_count += 1;
+                            outcomes[i] = ProbeOutcome::Good;
                             (BlockState::Good, None)
                         }
                     }
@@ -653,6 +747,7 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                         found_offset,
                     } => {
                         wrapped_count += 1;
+                        outcomes[i] = ProbeOutcome::Wrapped;
                         if first_wrap_diff.is_none() {
                             let diff = found_offset.abs_diff(expected_offset);
                             first_wrap_diff = Some(if diff > 0 { diff } else { expected_offset });
@@ -676,28 +771,29 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
                     }
                     VerifyStatus::ZeroFilled => {
                         bad_count += 1;
-                        zero_or_ff_count += 1;
+                        outcomes[i] = ProbeOutcome::ZeroOrFF;
                         if first_bad_offset.is_none() {
                             first_bad_offset = Some(off);
                             emit(&ProbeEvent::Log {
-                                msg: format!("🚨 偏移 {} 起读回全 0x00（黑洞/丢弃型扩容盘）", format_bytes(off)),
+                                msg: format!("⚠️ 偏移 {} 写入后读回全 0x00（疑似黑洞/丢弃区）", format_bytes(off)),
                             });
                         }
-                        (BlockState::Bad, Some("读回全 0x00（假容量黑洞区）".to_string()))
+                        (BlockState::Bad, Some("写入后读回全 0x00（疑似黑洞区）".to_string()))
                     }
                     VerifyStatus::FFFilled => {
                         bad_count += 1;
-                        zero_or_ff_count += 1;
+                        outcomes[i] = ProbeOutcome::ZeroOrFF;
                         if first_bad_offset.is_none() {
                             first_bad_offset = Some(off);
                             emit(&ProbeEvent::Log {
-                                msg: format!("🚨 偏移 {} 起读回全 0xFF（假容量未映射区）", format_bytes(off)),
+                                msg: format!("⚠️ 偏移 {} 写入后读回全 0xFF（疑似未映射区）", format_bytes(off)),
                             });
                         }
-                        (BlockState::Bad, Some("读回全 0xFF（假容量未映射区）".to_string()))
+                        (BlockState::Bad, Some("写入后读回全 0xFF（疑似未映射区）".to_string()))
                     }
                     VerifyStatus::Corrupted { reason } => {
                         bad_count += 1;
+                        outcomes[i] = ProbeOutcome::Corrupted;
                         if first_bad_offset.is_none() {
                             first_bad_offset = Some(off);
                         }
@@ -707,6 +803,7 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
             }
             Err(e) => {
                 bad_count += 1;
+                outcomes[i] = ProbeOutcome::ReadError;
                 if first_bad_offset.is_none() {
                     first_bad_offset = Some(off);
                 }
@@ -736,10 +833,13 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
         });
     }
 
-    // ---- Phase 3.5: If fake capacity detected, run quick binary search (<1s) to pinpoint exact real capacity! ----
-    let is_fake = wrapped_count > 0 || (zero_or_ff_count >= 2 && bad_count >= 2);
-    let mut precise_real_bytes = first_bad_offset
+    // ---- Phase 3.5: Classify genuine black-hole cliff vs isolated bad blocks ----
+    let black_hole_cliff = detect_black_hole_cliff(&offsets, &outcomes);
+    let is_fake = wrapped_count > 0 || black_hole_cliff.is_some();
+    let mut precise_real_bytes = black_hole_cliff
+        .map(|(cliff_off, _)| cliff_off)
         .or(first_wrap_diff)
+        .or(first_bad_offset)
         .unwrap_or(last_good_offset);
 
     if is_fake && !cancel_path.exists() {
@@ -762,18 +862,21 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     restore_backups(&mut dev, &offsets, &backups, &wrote_indices, &emit);
     drop(dev);
 
-    // Explicitly remount before reporting Done so user sees disk mounted immediately!
+    // Explicitly remount / unlock before reporting Done so user sees disk mounted immediately!
     #[cfg(target_os = "macos")]
     drop(_remount_guard);
+    #[cfg(target_os = "windows")]
+    drop(_win_lock_guard);
 
     let verdict = if is_fake {
         let reason = if !wrap_reason.is_empty() {
             wrap_reason
         } else {
+            let cliff_hits = black_hole_cliff.map(|(_, n)| n).unwrap_or(0);
             format!(
-                "从约 {} 起连续读回全 0x00 / 0xFF，共 {} 个异常区，判定为扩容盘/假容量设备！",
+                "从约 {} 起至盘尾连续读回全 0x00 / 0xFF（共 {} 个黑洞异常区），判定为扩容盘/假容量设备！",
                 format_bytes(precise_real_bytes),
-                zero_or_ff_count
+                cliff_hits
             )
         };
         Verdict::FakeCapacity {
@@ -834,6 +937,70 @@ fn restore_backups<F: Fn(&ProbeEvent)>(
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Unwritten,
+    Good,
+    Slow,
+    Wrapped,
+    ZeroOrFF,
+    Corrupted,
+    ReadError,
+}
+
+impl ProbeOutcome {
+    fn is_written(self) -> bool {
+        !matches!(self, ProbeOutcome::Unwritten)
+    }
+
+    fn is_failed(self) -> bool {
+        matches!(
+            self,
+            ProbeOutcome::Wrapped
+                | ProbeOutcome::ZeroOrFF
+                | ProbeOutcome::Corrupted
+                | ProbeOutcome::ReadError
+        )
+    }
+}
+
+/// Distinguishes a genuine black-hole/discard fake-capacity cliff from isolated bad blocks
+/// or write-permission failures.
+///
+/// Requires a sustained tail of failures (>= 85% of all written probes from the cliff offset
+/// through the end of the disk, with at least 3 failed written probes and at least 2 `ZeroOrFF`
+/// hits). Isolated bad blocks in the middle of a drive that passes to the end return `None`.
+fn detect_black_hole_cliff(offsets: &[u64], outcomes: &[ProbeOutcome]) -> Option<(u64, usize)> {
+    let n = offsets.len().min(outcomes.len());
+    for i in 0..n {
+        if outcomes[i] != ProbeOutcome::ZeroOrFF {
+            continue;
+        }
+        let mut written_tail = 0usize;
+        let mut failed_tail = 0usize;
+        let mut zero_ff_tail = 0usize;
+        for &o in &outcomes[i..n] {
+            if !o.is_written() {
+                continue;
+            }
+            written_tail += 1;
+            if o.is_failed() {
+                failed_tail += 1;
+            }
+            if o == ProbeOutcome::ZeroOrFF {
+                zero_ff_tail += 1;
+            }
+        }
+        if failed_tail >= 3
+            && zero_ff_tail >= 2
+            && (failed_tail as f64 / written_tail.max(1) as f64) >= 0.85
+        {
+            return Some((offsets[i], zero_ff_tail));
+        }
+    }
+    None
+}
+
 /// Fast ~10-step lossless binary search to pinpoint true real capacity down to ~16 MiB.
 fn binary_search_real_capacity(dev: &mut DirectFile, disk_bytes: u64, anchor: u64) -> Option<u64> {
     let mut lo = anchor;
@@ -843,6 +1010,19 @@ fn binary_search_real_capacity(dev: &mut DirectFile, disk_bytes: u64, anchor: u6
     let mut mid_orig = AlignedBuffer::new(PROBE_BLOCK_SIZE);
     let mut mid_buf = AlignedBuffer::new(PROBE_BLOCK_SIZE);
     let mut read_buf = AlignedBuffer::new(PROBE_BLOCK_SIZE);
+
+    // First verify that the anchor itself can be written and read back cleanly;
+    // if even the anchor fails to write or verify, do NOT fabricate a bogus `anchor` (32 MiB) size.
+    fill_buffer(&mut anchor_buf, bs_run, anchor);
+    if dev.write_at(anchor, &anchor_buf).is_err() {
+        return None;
+    }
+    let _ = dev.flush_to_media();
+    let anchor_works = dev.read_at(anchor, &mut read_buf).is_ok()
+        && verify_buffer(&read_buf, bs_run, anchor) == VerifyStatus::Ok;
+    if !anchor_works {
+        return None;
+    }
 
     for _ in 0..11 {
         if hi.saturating_sub(lo) <= 16 * MIB {
@@ -859,14 +1039,15 @@ fn binary_search_real_capacity(dev: &mut DirectFile, disk_bytes: u64, anchor: u6
         // Write fresh anchor and mid markers
         fill_buffer(&mut anchor_buf, bs_run, anchor);
         fill_buffer(&mut mid_buf, bs_run, mid);
-        let _ = dev.write_at(anchor, &anchor_buf);
-        let write_ok = dev.write_at(mid, &mid_buf).is_ok();
+        let anchor_write_ok = dev.write_at(anchor, &anchor_buf).is_ok();
+        let write_ok = anchor_write_ok && dev.write_at(mid, &mid_buf).is_ok();
         let _ = dev.flush_to_media();
 
         let mid_ok = write_ok
             && dev.read_at(mid, &mut read_buf).is_ok()
             && verify_buffer(&read_buf, bs_run, mid) == VerifyStatus::Ok;
-        let anchor_ok = dev.read_at(anchor, &mut read_buf).is_ok()
+        let anchor_ok = anchor_write_ok
+            && dev.read_at(anchor, &mut read_buf).is_ok()
             && verify_buffer(&read_buf, bs_run, anchor) == VerifyStatus::Ok;
 
         // Immediately restore mid's original sector!
@@ -952,5 +1133,49 @@ mod tests {
         // Verify 16 GiB boundary region is probed
         let gb16 = 16u64 * 1024 * 1024 * 1024;
         assert!(offsets.iter().any(|&o| o.abs_diff(gb16) <= 4 * MIB));
+    }
+
+    #[test]
+    fn black_hole_cliff_rejects_isolated_bad_blocks_and_unwritten_probes() {
+        let size_128gb = 128u64 * 1024 * 1024 * 1024;
+        let offsets = build_probe_offsets(size_128gb, 128);
+
+        // 1. All unwritten (e.g., write denied): NEVER a black-hole fake drive!
+        let all_unwritten = vec![ProbeOutcome::Unwritten; offsets.len()];
+        assert_eq!(detect_black_hole_cliff(&offsets, &all_unwritten), None);
+
+        // 2. Genuine 128 GB drive with 8 isolated ZeroOrFF bad blocks scattered across the disk
+        //    while the rest up to 128 GB passes: MUST NOT be classified as fake capacity!
+        let mut isolated = vec![ProbeOutcome::Good; offsets.len()];
+        for idx in [5, 17, 31, 48, 63, 79, 95, 110] {
+            isolated[idx] = ProbeOutcome::ZeroOrFF;
+        }
+        assert_eq!(detect_black_hole_cliff(&offsets, &isolated), None);
+
+        // 3. Real 32 GiB black-hole fake drive (128 GiB nominal): probes >= 32 GiB read 0x00/0xFF
+        let gb32 = 32u64 * 1024 * 1024 * 1024;
+        let mut fake32 = vec![ProbeOutcome::Good; offsets.len()];
+        for (i, &off) in offsets.iter().enumerate() {
+            if off >= gb32 {
+                fake32[i] = ProbeOutcome::ZeroOrFF;
+            }
+        }
+        let (cliff_off, hits) = detect_black_hole_cliff(&offsets, &fake32)
+            .expect("must detect genuine 32 GiB black-hole cliff");
+        assert!(cliff_off >= gb32 && cliff_off <= gb32 + 2 * 1024 * MIB);
+        assert!(hits >= 80);
+
+        // 4. Genuine 1 isolated bad block at 10 GiB + real 64 GiB fake cliff: pinpoints 64 GiB!
+        let gb64 = 64u64 * 1024 * 1024 * 1024;
+        let mut mixed = vec![ProbeOutcome::Good; offsets.len()];
+        mixed[10] = ProbeOutcome::ZeroOrFF;
+        for (i, &off) in offsets.iter().enumerate() {
+            if off >= gb64 {
+                mixed[i] = ProbeOutcome::ZeroOrFF;
+            }
+        }
+        let (cliff_off_64, _) = detect_black_hole_cliff(&offsets, &mixed)
+            .expect("must detect 64 GiB cliff despite earlier isolated bad block");
+        assert!(cliff_off_64 >= gb64);
     }
 }

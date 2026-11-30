@@ -223,6 +223,9 @@ fn run_fast_prealloc_probe(
     let write_start = Instant::now();
     let mut open_chunk_idx: Option<usize> = None;
     let mut open_file: Option<DirectFile> = None;
+    let mut wrote_ok = vec![false; grid_count];
+    let mut write_fail_count: usize = 0;
+    let mut first_write_err: Option<String> = None;
 
     for cell_idx in 0..grid_count {
         if ctx.is_cancelled() {
@@ -249,11 +252,24 @@ fn run_fast_prealloc_probe(
                     open_chunk_idx = Some(c_idx);
                 }
                 Err(e) => {
+                    write_fail_count += 1;
+                    if first_write_err.is_none() {
+                        first_write_err = Some(e.to_string());
+                    }
                     ctx.log(format!("打开分片 #{} 写入失败: {}", c_idx, e));
                     ctx.update(|s| {
                         s.blocks[cell_idx].state = BlockState::Bad;
                         s.blocks[cell_idx].note = Some(format!("I/O 错误: {}", e));
                     });
+                    if total_written == 0 && write_fail_count >= 3 {
+                        ctx.finish(Verdict::Failed {
+                            error: format!(
+                                "文件写入连续失败（{}），测试已中止以防误判（请检查设备是否只读、空间不足或掉盘）。",
+                                first_write_err.unwrap_or_else(|| e.to_string())
+                            ),
+                        });
+                        return;
+                    }
                     continue;
                 }
             }
@@ -267,6 +283,7 @@ fn run_fast_prealloc_probe(
 
         match res {
             Ok(()) => {
+                wrote_ok[cell_idx] = true;
                 total_written += PROBE_SIZE as u64;
                 let avg_w = (total_written as f64 / (1024.0 * 1024.0))
                     / write_start.elapsed().as_secs_f64().max(1e-6);
@@ -284,6 +301,10 @@ fn run_fast_prealloc_probe(
                 });
             }
             Err(e) => {
+                write_fail_count += 1;
+                if first_write_err.is_none() {
+                    first_write_err = Some(e.to_string());
+                }
                 ctx.log(format!(
                     "偏移 {} 处写入失败: {}",
                     format_bytes(offset),
@@ -293,6 +314,15 @@ fn run_fast_prealloc_probe(
                     s.blocks[cell_idx].state = BlockState::Bad;
                     s.blocks[cell_idx].note = Some(format!("写入失败: {}", e));
                 });
+                if total_written == 0 && write_fail_count >= 3 {
+                    ctx.finish(Verdict::Failed {
+                        error: format!(
+                            "探针写入连续失败（{}），测试已中止以防误判（请检查设备是否只读、被占用或掉盘）。",
+                            first_write_err.unwrap_or_else(|| e.to_string())
+                        ),
+                    });
+                    return;
+                }
             }
         }
     }
@@ -302,7 +332,17 @@ fn run_fast_prealloc_probe(
     }
     open_chunk_idx = None;
 
-    // Step 3: Unbuffered read-back verification of every sentinel!
+    if total_written == 0 {
+        ctx.finish(Verdict::Failed {
+            error: format!(
+                "未能写入任何探针数据（{}），请检查磁盘是否只读或空间不足。",
+                first_write_err.unwrap_or_else(|| "写入失败".to_string())
+            ),
+        });
+        return;
+    }
+
+    // Step 3: Unbuffered read-back verification of every WRITTEN sentinel!
     // Reading from offset 0 upward immediately catches wrap-around overwrites AND high-offset black holes!
     ctx.update(|s| {
         s.phase_label = format!("阶段 3/3：绕过系统缓存回读校验全部 {} 个探针...", grid_count);
@@ -323,6 +363,10 @@ fn run_fast_prealloc_probe(
                 summary: "快速扩容测试已取消，临时文件已清理。".to_string(),
             });
             return;
+        }
+        if !wrote_ok[cell_idx] {
+            // Skip cells whose write failed so zero-initialized gaps are never misread as fake black holes.
+            continue;
         }
 
         let offset = ((cell_idx as u64) * cell_span / 4096) * 4096;
@@ -725,16 +769,40 @@ fn finalize_expand_verdict(
     zero_or_ff_hits: usize,
     wrap_reason: String,
 ) {
-    let (good, slow, bad, wrapped) = ctx
+    let (good, slow, bad, wrapped, has_black_hole_cliff, cliff_offset) = ctx
         .state
         .lock()
-        .map(|s| s.count_blocks())
-        .unwrap_or((0, 0, 0, 0));
+        .map(|s| {
+            let (g, sl, b, w) = s.count_blocks();
+            let tested_blocks: Vec<&BlockCell> = s
+                .blocks
+                .iter()
+                .filter(|c| !matches!(c.state, BlockState::Untested | BlockState::Writing | BlockState::Written))
+                .collect();
+            let mut cliff: Option<u64> = None;
+            for i in 0..tested_blocks.len() {
+                if !matches!(tested_blocks[i].state, BlockState::Bad) {
+                    continue;
+                }
+                let tail = &tested_blocks[i..];
+                let tail_bad = tail
+                    .iter()
+                    .filter(|c| matches!(c.state, BlockState::Bad | BlockState::Wrapped))
+                    .count();
+                if tail_bad >= 3 && (tail_bad as f64 / tail.len().max(1) as f64) >= 0.85 {
+                    cliff = Some(tested_blocks[i].offset_bytes);
+                    break;
+                }
+            }
+            (g, sl, b, w, cliff.is_some(), cliff)
+        })
+        .unwrap_or((0, 0, 0, 0, false, None));
 
     let reported = disk.physical_bytes.max(disk.total_bytes);
 
-    if wrapped > 0 || (zero_or_ff_hits >= 3 && bad >= 3) {
+    if wrapped > 0 || (zero_or_ff_hits >= 3 && has_black_hole_cliff) {
         let est_real = first_wrap_offset
+            .or(cliff_offset)
             .or(first_bad_offset)
             .unwrap_or(last_good_offset)
             .min(tested_bytes);

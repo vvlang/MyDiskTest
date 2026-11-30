@@ -933,7 +933,10 @@ pub fn execute_soft_remap<F: Fn(f32, &str)>(
         let _ = dev.write_at(off, &zero_buf);
         // Pass 2: deterministic pattern write + flush + timed read-back verify
         fill_buffer(&mut pat_buf, run_id, off);
-        let w_ok = dev.write_at(off, &pat_buf).is_ok() && dev.flush_to_media().is_ok();
+        let w_ok = dev.write_at(off, &pat_buf).is_ok();
+        if w_ok {
+            let _ = dev.flush_to_media();
+        }
         let t0 = Instant::now();
         let r_ok = w_ok && dev.read_at(off, &mut read_buf).is_ok();
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -1380,7 +1383,21 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     }
 
     #[cfg(target_os = "windows")]
-    let _win_lock = lock_and_dismount_windows_volume(&spec.mount_point);
+    let _win_lock = {
+        emit(&RepairEvent::Phase {
+            label: format!(
+                "正在锁定并卸载 {} 上的所有挂载卷以便执行底层扇区维修...",
+                spec.raw_disk_path
+            ),
+        });
+        let guard = crate::disk::direct_io::WinDiskVolumeGuard::lock_and_dismount_physical_disk(
+            &spec.raw_disk_path,
+        );
+        emit(&RepairEvent::Log {
+            msg: guard.summary(),
+        });
+        guard
+    };
 
     let mut dev = match DirectFile::open_rw(Path::new(&spec.raw_disk_path)) {
         Ok(d) => d,
@@ -1628,80 +1645,6 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
 
     emit(&result);
     0
-}
-
-#[cfg(target_os = "windows")]
-struct WinVolumeLock {
-    file: std::fs::File,
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for WinVolumeLock {
-    fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::System::IO::DeviceIoControl;
-        const FSCTL_UNLOCK_VOLUME: u32 = 0x0009001C;
-        let mut ret: u32 = 0;
-        unsafe {
-            DeviceIoControl(
-                self.file.as_raw_handle(),
-                FSCTL_UNLOCK_VOLUME,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &mut ret,
-                std::ptr::null_mut(),
-            );
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn lock_and_dismount_windows_volume(mount_point: &str) -> Option<WinVolumeLock> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-    use windows_sys::Win32::System::IO::DeviceIoControl;
-
-    const FSCTL_LOCK_VOLUME: u32 = 0x00090018;
-    const FSCTL_DISMOUNT_VOLUME: u32 = 0x00090020;
-
-    if mount_point.len() < 2 || mount_point.as_bytes()[1] != b':' {
-        return None;
-    }
-    let vol_path = format!(r"\\.\{}:", &mount_point[..1]);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(&vol_path)
-        .ok()?;
-    let handle = file.as_raw_handle();
-    let mut ret: u32 = 0;
-    unsafe {
-        let _ = DeviceIoControl(
-            handle,
-            FSCTL_LOCK_VOLUME,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut ret,
-            std::ptr::null_mut(),
-        );
-        let _ = DeviceIoControl(
-            handle,
-            FSCTL_DISMOUNT_VOLUME,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut ret,
-            std::ptr::null_mut(),
-        );
-    }
-    Some(WinVolumeLock { file })
 }
 
 #[cfg(target_os = "windows")]

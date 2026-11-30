@@ -309,6 +309,340 @@ pub fn get_volume_space(path: &Path) -> io::Result<(u64, u64)> {
     }
 }
 
+/// Windows RAII guard that locks and dismounts ALL mounted volumes residing on a target
+/// `\\.\PhysicalDriveN` before raw physical sector writes, and unlocks/closes them on drop
+/// so Windows transparently remounts the intact filesystem afterwards.
+///
+/// Since Windows Vista, `WriteFile` on `\\.\PhysicalDriveN` fails with `ERROR_ACCESS_DENIED` (5)
+/// for any sector belonging to a mounted volume unless that volume has been locked/dismounted
+/// and the volume handle stays open for the duration of the raw writes.
+#[cfg(target_os = "windows")]
+pub struct WinDiskVolumeGuard {
+    volumes: Vec<LockedWinVolume>,
+}
+
+#[cfg(target_os = "windows")]
+struct LockedWinVolume {
+    file: File,
+    locked: bool,
+    dismounted: bool,
+    label: String,
+}
+
+#[cfg(target_os = "windows")]
+impl WinDiskVolumeGuard {
+    pub fn lock_and_dismount_physical_disk(raw_disk_path: &str) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::time::Duration;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetLogicalDrives, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        const FSCTL_LOCK_VOLUME: u32 = 0x00090018;
+        const FSCTL_DISMOUNT_VOLUME: u32 = 0x00090020;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FindFirstVolumeW(
+                lpsz_volume_name: *mut u16,
+                cch_buffer_length: u32,
+            ) -> *mut std::ffi::c_void;
+            fn FindNextVolumeW(
+                h_find_volume: *mut std::ffi::c_void,
+                lpsz_volume_name: *mut u16,
+                cch_buffer_length: u32,
+            ) -> i32;
+            fn FindVolumeClose(h_find_volume: *mut std::ffi::c_void) -> i32;
+        }
+
+        let Some(target_disk_num) = parse_physical_drive_number(raw_disk_path) else {
+            return Self { volumes: Vec::new() };
+        };
+        // Hard safety guard: never lock/dismount PhysicalDrive0!
+        if target_disk_num == 0 {
+            return Self { volumes: Vec::new() };
+        }
+
+        let sys_drive_letter = std::env::var("SystemDrive")
+            .ok()
+            .and_then(|s| s.chars().next())
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('C');
+        // Never lock/dismount the physical disk hosting the OS SystemDrive (even if not PhysicalDrive0)!
+        if win_volume_belongs_to_disk(&format!(r"\\.\{}:", sys_drive_letter), target_disk_num) {
+            return Self { volumes: Vec::new() };
+        }
+
+        // 1. Discover ALL volumes on target_disk_num via FindFirstVolumeW/FindNextVolumeW
+        //    (covers both drive-letter volumes and unmounted/hidden partitions like EFI).
+        let mut matched_paths: Vec<(String, String)> = Vec::new();
+        let invalid_handle = -1isize as *mut std::ffi::c_void;
+        let mut name_buf = [0u16; 512];
+        let find_h = unsafe { FindFirstVolumeW(name_buf.as_mut_ptr(), name_buf.len() as u32) };
+        if !find_h.is_null() && find_h != invalid_handle {
+            loop {
+                let nul_pos = name_buf.iter().position(|&c| c == 0).unwrap_or(name_buf.len());
+                let raw_name = String::from_utf16_lossy(&name_buf[..nul_pos]);
+                let trimmed = raw_name.trim_end_matches('\\').to_string();
+                if !trimmed.is_empty() && win_volume_belongs_to_disk(&trimmed, target_disk_num) {
+                    matched_paths.push((trimmed.clone(), trimmed));
+                }
+                name_buf.fill(0);
+                let ok = unsafe {
+                    FindNextVolumeW(find_h, name_buf.as_mut_ptr(), name_buf.len() as u32)
+                };
+                if ok == 0 {
+                    break;
+                }
+            }
+            unsafe {
+                FindVolumeClose(find_h);
+            }
+        }
+
+        // 2. Fallback: scan logical drive letters A:..Z: if volume GUID enumeration found none
+        //    (e.g., superfloppy removable media without a mount-manager GUID entry).
+        if matched_paths.is_empty() {
+            let mask = unsafe { GetLogicalDrives() };
+            for i in 0..26u8 {
+                if (mask & (1 << i)) == 0 {
+                    continue;
+                }
+                let letter = (b'A' + i) as char;
+                if letter.eq_ignore_ascii_case(&sys_drive_letter) {
+                    continue;
+                }
+                let vol_path = format!(r"\\.\{}:", letter);
+                if win_volume_belongs_to_disk(&vol_path, target_disk_num) {
+                    matched_paths.push((vol_path, format!("{}:", letter)));
+                }
+            }
+        }
+
+        let mut locked_vols = Vec::new();
+        for (vol_path, label) in matched_paths {
+            let Ok(file) = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&vol_path)
+            else {
+                continue;
+            };
+            let handle = file.as_raw_handle();
+            let mut locked = false;
+            for attempt in 0..5 {
+                let mut ret: u32 = 0;
+                let ok = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        FSCTL_LOCK_VOLUME,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut ret,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    locked = true;
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+            }
+
+            // Always send FSCTL_DISMOUNT_VOLUME: even if FSCTL_LOCK_VOLUME returned busy
+            // (e.g., Explorer had a handle open), dismount invalidates cached handles and
+            // allows raw writes to \\.\PhysicalDriveN while this volume handle stays open.
+            let mut ret: u32 = 0;
+            let dismounted = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_DISMOUNT_VOLUME,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                ) != 0
+            };
+
+            locked_vols.push(LockedWinVolume {
+                file,
+                locked,
+                dismounted,
+                label,
+            });
+        }
+
+        Self {
+            volumes: locked_vols,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn locked_count(&self) -> usize {
+        self.volumes.iter().filter(|v| v.locked || v.dismounted).count()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.volumes.is_empty() {
+            return "未检测到需要卸载的挂载卷（直接访问原始物理磁盘）".to_string();
+        }
+        let locked_n = self.volumes.iter().filter(|v| v.locked).count();
+        let dismounted_n = self.volumes.iter().filter(|v| v.dismounted).count();
+        format!(
+            "已处理目标磁盘上的 {} 个挂载卷（锁定 {} / 卸载 {}），测试完成后将自动恢复挂载",
+            self.volumes.len(),
+            locked_n,
+            dismounted_n
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WinDiskVolumeGuard {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+
+        const FSCTL_UNLOCK_VOLUME: u32 = 0x0009001C;
+        for vol in self.volumes.drain(..) {
+            let _ = &vol.label;
+            if vol.locked {
+                let mut ret: u32 = 0;
+                unsafe {
+                    DeviceIoControl(
+                        vol.file.as_raw_handle(),
+                        FSCTL_UNLOCK_VOLUME,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut ret,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            drop(vol.file);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn parse_physical_drive_number(raw_disk_path: &str) -> Option<u32> {
+    let lower = raw_disk_path.to_ascii_lowercase();
+    let idx = lower.find("physicaldrive")?;
+    let digits: String = lower[idx + "physicaldrive".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "windows")]
+fn win_volume_belongs_to_disk(vol_path: &str, target_disk_num: u32) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = 0x002D1080;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x00560000;
+
+    #[repr(C)]
+    struct StorageDeviceNumber {
+        device_type: u32,
+        device_number: u32,
+        partition_number: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DiskExtent {
+        disk_number: u32,
+        _pad: u32,
+        starting_offset: i64,
+        extent_length: i64,
+    }
+
+    #[repr(C)]
+    struct VolumeDiskExtents {
+        number_of_disk_extents: u32,
+        _pad: u32,
+        extents: [DiskExtent; 8],
+    }
+
+    // Open with access_mode(0) (metadata-only) so we never touch C: or unrelated volumes for write!
+    let Ok(file) = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(vol_path)
+    else {
+        return false;
+    };
+    let handle = file.as_raw_handle();
+
+    let mut dev_num = StorageDeviceNumber {
+        device_type: 0,
+        device_number: 0,
+        partition_number: 0,
+    };
+    let mut ret: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_DEVICE_NUMBER,
+            std::ptr::null_mut(),
+            0,
+            &mut dev_num as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<StorageDeviceNumber>() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        return dev_num.device_number == target_disk_num;
+    }
+
+    let mut extents = VolumeDiskExtents {
+        number_of_disk_extents: 0,
+        _pad: 0,
+        extents: [DiskExtent {
+            disk_number: 0,
+            _pad: 0,
+            starting_offset: 0,
+            extent_length: 0,
+        }; 8],
+    };
+    let ok2 = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null_mut(),
+            0,
+            &mut extents as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<VolumeDiskExtents>() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok2 != 0 {
+        let count = (extents.number_of_disk_extents as usize).min(extents.extents.len());
+        return extents.extents[..count]
+            .iter()
+            .any(|e| e.disk_number == target_disk_num);
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
