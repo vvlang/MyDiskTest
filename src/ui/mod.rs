@@ -311,7 +311,7 @@ impl eframe::App for MyDiskTestApp {
                             .color(Color32::from_rgb(56, 189, 248)),
                     );
                     ui.label(
-                        RichText::new("v1.7.4  •  扩容检测 / 坏块扫描 / 坏块屏蔽维修 / 主控闪存 / 速度基准 / 老化拷机")
+                        RichText::new("v1.8.0  •  扩容检测 / 坏块扫描 / 坏块屏蔽维修 / 主控闪存 / 速度基准 / 老化拷机")
                             .weak()
                             .small(),
                     );
@@ -358,7 +358,7 @@ impl eframe::App for MyDiskTestApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("MyDiskTest Next v1.7.4")
+                        RichText::new("MyDiskTest Next v1.8.0")
                             .small()
                             .weak(),
                     );
@@ -895,6 +895,18 @@ impl MyDiskTestApp {
                                     .range(0.5..=200.0)
                                     .speed(0.5)
                                     .suffix(" MB/s"),
+                            );
+                            ui.separator();
+                            ui.label("突发掉速:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.config.speed_drop_pct)
+                                    .range(0.0..=90.0)
+                                    .speed(5.0)
+                                    .prefix("≥ ")
+                                    .suffix("%"),
+                            )
+                            .on_hover_text(
+                                "当读取速度较当前正常滚动基准骤降达到或超过此比例时，自动标记为橙色【突发掉速】区并记录精确 LBA（设为 0% 关闭）",
                             );
                             ui.separator();
                             ui.colored_label(

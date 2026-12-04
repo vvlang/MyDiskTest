@@ -442,23 +442,35 @@ pub fn render_aging_table(ui: &mut Ui, records: &[AgingCycleRecord]) {
         });
 }
 
-/// Renders the HD Tune Pro Error Scan bad/slow sector coordinate list (LBA & byte offset).
+/// Renders the HD Tune Pro Error Scan bad/drop/slow sector coordinate list (LBA & byte offset).
 pub fn render_bad_sectors_table(ui: &mut Ui, entries: &[BadSectorEntry]) {
     let hard_cnt = entries.iter().filter(|e| e.is_hard_error).count();
-    let slow_cnt = entries.len().saturating_sub(hard_cnt);
+    let drop_cnt = entries
+        .iter()
+        .filter(|e| !e.is_hard_error && e.reason.contains("突发掉速"))
+        .count();
+    let slow_cnt = entries.len().saturating_sub(hard_cnt + drop_cnt);
 
     ui.horizontal(|ui| {
-        ui.strong("坏道 / 慢速扇区定位清单");
+        ui.strong("坏道 / 掉速 / 慢速扇区定位清单");
         if entries.is_empty() {
-            ui.colored_label(Color32::from_rgb(34, 197, 94), "（当前未发现任何坏道或慢速扇区）");
+            ui.colored_label(
+                Color32::from_rgb(34, 197, 94),
+                "（当前未发现任何坏道、突发掉速或慢速扇区）",
+            );
         } else {
             ui.colored_label(
                 if hard_cnt > 0 {
                     Color32::from_rgb(239, 68, 68)
+                } else if drop_cnt > 0 {
+                    Color32::from_rgb(249, 115, 22)
                 } else {
                     Color32::from_rgb(245, 158, 11)
                 },
-                format!("（硬坏道 {} 处 / 慢速预警 {} 处）", hard_cnt, slow_cnt),
+                format!(
+                    "（硬坏道 {} 处 / 突发掉速 {} 处 / 慢速预警 {} 处）",
+                    hard_cnt, drop_cnt, slow_cnt
+                ),
             );
         }
     });
@@ -490,6 +502,8 @@ pub fn render_bad_sectors_table(ui: &mut Ui, entries: &[BadSectorEntry]) {
                             for e in entries.iter().take(300) {
                                 let color = if e.is_hard_error {
                                     Color32::from_rgb(248, 113, 113)
+                                } else if e.reason.contains("突发掉速") {
+                                    Color32::from_rgb(251, 146, 60)
                                 } else {
                                     Color32::from_rgb(251, 191, 36)
                                 };

@@ -332,7 +332,7 @@ pub fn run(ctx: &EngineContext, disk: &DiskInfo, config: &TestConfig) {
                     match b {
                         BlockState::Untested | BlockState::Writing | BlockState::Written => 0,
                         BlockState::Good => 1,
-                        BlockState::Slow => 2,
+                        BlockState::Slow | BlockState::SpeedDrop => 2,
                         BlockState::Bad => 3,
                         BlockState::Wrapped => 4,
                     }

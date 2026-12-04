@@ -68,6 +68,7 @@ pub enum BlockState {
     Written,
     Good,
     Slow,
+    SpeedDrop,
     Bad,
     Wrapped,
 }
@@ -198,6 +199,9 @@ pub struct TestConfig {
     pub grid_blocks: usize,
     /// Speed threshold (MB/s) below which a verified block is marked "Slow / Warning".
     pub slow_threshold_mb_s: f64,
+    /// Relative sudden speed-drop percentage threshold (0 = disabled, default 50.0 = >= 50% drop vs rolling baseline).
+    #[serde(default = "default_speed_drop_pct")]
+    pub speed_drop_pct: f64,
     /// Aging test cycle count (`0` = infinite until user stops).
     pub aging_cycles: u32,
     /// Automatically delete temporary test files when finished or cancelled.
@@ -214,6 +218,10 @@ pub struct TestConfig {
     pub safety_margin_mb: u64,
 }
 
+fn default_speed_drop_pct() -> f64 {
+    50.0
+}
+
 impl Default for TestConfig {
     fn default() -> Self {
         Self {
@@ -222,6 +230,7 @@ impl Default for TestConfig {
             chunk_size_mb: 1024,
             grid_blocks: 128,
             slow_threshold_mb_s: 5.0,
+            speed_drop_pct: 50.0,
             aging_cycles: 5,
             auto_cleanup: true,
             use_raw_lba_probe: true,
@@ -307,7 +316,7 @@ impl LiveTestSnapshot {
         for b in &self.blocks {
             match b.state {
                 BlockState::Good => good += 1,
-                BlockState::Slow => slow += 1,
+                BlockState::Slow | BlockState::SpeedDrop => slow += 1,
                 BlockState::Bad => bad += 1,
                 BlockState::Wrapped => wrapped += 1,
                 _ => {}
@@ -464,6 +473,7 @@ mod tests {
             chunk_size_mb: 64,
             grid_blocks: 16,
             slow_threshold_mb_s: 0.1,
+            speed_drop_pct: 50.0,
             aging_cycles,
             auto_cleanup: true,
             use_raw_lba_probe: false,

@@ -48,9 +48,9 @@ cat > "${STAGE_APP}/Contents/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.7.4</string>
+    <string>1.8.0</string>
     <key>CFBundleVersion</key>
-    <string>23</string>
+    <string>24</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 AIYeon. All rights reserved.</string>
     <key>LSMinimumSystemVersion</key>

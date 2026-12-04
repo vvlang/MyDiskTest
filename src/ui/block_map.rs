@@ -14,7 +14,8 @@ pub fn block_color(state: BlockState, dark: bool) -> Color32 {
         BlockState::Writing => Color32::from_rgb(56, 189, 248), // Bright sky blue
         BlockState::Written => Color32::from_rgb(59, 130, 246), // Blue (pending verify)
         BlockState::Good => Color32::from_rgb(34, 197, 94),     // Emerald green
-        BlockState::Slow => Color32::from_rgb(245, 158, 11),    // Amber warning
+        BlockState::Slow => Color32::from_rgb(245, 158, 11),    // Amber slow warning
+        BlockState::SpeedDrop => Color32::from_rgb(249, 115, 22), // Vivid orange sudden speed drop
         BlockState::Bad => Color32::from_rgb(239, 68, 68),      // Red bad block
         BlockState::Wrapped => Color32::from_rgb(168, 85, 247), // Purple fake wrap-around
     }
@@ -27,6 +28,7 @@ pub fn state_label_zh(state: BlockState) -> &'static str {
         BlockState::Written => "已写入（待回读校验）",
         BlockState::Good => "正常（校验通过）",
         BlockState::Slow => "慢速预警",
+        BlockState::SpeedDrop => "突发掉速（较基准骤降）",
         BlockState::Bad => "坏块 / 数据损坏",
         BlockState::Wrapped => "扩容回绕（假容量）",
     }
@@ -40,6 +42,7 @@ pub fn render_block_map(ui: &mut Ui, blocks: &[BlockCell]) {
     let mut good = 0usize;
     let mut written = 0usize;
     let mut slow = 0usize;
+    let mut speed_drop = 0usize;
     let mut bad = 0usize;
     let mut wrapped = 0usize;
     for b in blocks {
@@ -47,13 +50,14 @@ pub fn render_block_map(ui: &mut Ui, blocks: &[BlockCell]) {
             BlockState::Good => good += 1,
             BlockState::Written | BlockState::Writing => written += 1,
             BlockState::Slow => slow += 1,
+            BlockState::SpeedDrop => speed_drop += 1,
             BlockState::Bad => bad += 1,
             BlockState::Wrapped => wrapped += 1,
             BlockState::Untested => {}
         }
     }
 
-    let checked = (good + slow + bad + wrapped).max(1);
+    let checked = (good + slow + speed_drop + bad + wrapped).max(1);
     let damaged_pct = ((bad + wrapped) as f64 / checked as f64) * 100.0;
     let block_size_label = blocks
         .first()
@@ -71,6 +75,11 @@ pub fn render_block_map(ui: &mut Ui, blocks: &[BlockCell]) {
             legend_chip(ui, block_color(BlockState::Written, dark), &format!("待校 {}", written));
         }
         legend_chip(ui, block_color(BlockState::Slow, dark), &format!("慢速 {}", slow));
+        legend_chip(
+            ui,
+            block_color(BlockState::SpeedDrop, dark),
+            &format!("突发掉速 {}", speed_drop),
+        );
         legend_chip(ui, block_color(BlockState::Bad, dark), &format!("坏道/损坏 {}", bad));
         if wrapped > 0 {
             legend_chip(
@@ -79,7 +88,7 @@ pub fn render_block_map(ui: &mut Ui, blocks: &[BlockCell]) {
                 &format!("扩容回绕 {}", wrapped),
             );
         }
-        if good + slow + bad + wrapped > 0 {
+        if good + slow + speed_drop + bad + wrapped > 0 {
             ui.separator();
             let dmg_color = if bad + wrapped > 0 {
                 Color32::from_rgb(239, 68, 68)
@@ -162,7 +171,12 @@ pub fn render_block_map(ui: &mut Ui, blocks: &[BlockCell]) {
                 ui.label(format!("读取速度：{:.2} MB/s", cell.read_mb_s));
             }
             if let Some(ref note) = cell.note {
-                ui.colored_label(Color32::from_rgb(248, 113, 113), note);
+                let note_color = match cell.state {
+                    BlockState::SpeedDrop => Color32::from_rgb(251, 146, 60),
+                    BlockState::Slow => Color32::from_rgb(251, 191, 36),
+                    _ => Color32::from_rgb(248, 113, 113),
+                };
+                ui.colored_label(note_color, note);
             }
         });
     }

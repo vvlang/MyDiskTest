@@ -209,6 +209,16 @@ pub fn analyze_repair_plan(
                         });
                     }
                 }
+                BlockState::SpeedDrop => {
+                    // Sudden speed-drop blocks are always eligible for slow/degraded zone refresh & masking!
+                    slow_block_count += 1;
+                    if cell_end > cell.offset_bytes {
+                        raw_slow.push(ByteRange {
+                            start: cell.offset_bytes,
+                            end: cell_end,
+                        });
+                    }
+                }
                 BlockState::Good => {
                     // If user set a stricter custom slow threshold (e.g. < 15 MB/s), catch slow-ish Good blocks too!
                     if slow_cutoff_mb_s > 0.0
@@ -236,7 +246,10 @@ pub fn analyze_repair_plan(
                     start: bs.offset_bytes,
                     end,
                 });
-            } else if slow_cutoff_mb_s <= 0.0 || bs.speed_mb_s < slow_cutoff_mb_s {
+            } else if bs.reason.contains("突发掉速")
+                || slow_cutoff_mb_s <= 0.0
+                || bs.speed_mb_s < slow_cutoff_mb_s
+            {
                 raw_slow.push(ByteRange {
                     start: bs.offset_bytes,
                     end,

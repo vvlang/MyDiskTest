@@ -5,6 +5,7 @@ use crate::engine::{
     BadSectorEntry, BlockCell, BlockState, EngineContext, SpeedSample, TestConfig, Verdict,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -117,6 +118,7 @@ fn run_raw_disk_error_scan(
             grid_count,
             config.error_scan_quick,
             config.slow_threshold_mb_s,
+            config.speed_drop_pct,
             || ctx.is_cancelled(),
             &emit,
         );
@@ -174,6 +176,7 @@ fn run_raw_disk_error_scan(
         grid_count,
         config.error_scan_quick,
         config.slow_threshold_mb_s,
+        config.speed_drop_pct,
         &status_file,
         &cancel_file,
     ) {
@@ -346,6 +349,76 @@ fn apply_scan_event(ctx: &EngineContext, ev: ScanEvent) -> bool {
     }
 }
 
+/// Adaptive rolling-median speed baseline tracker for sudden speed-drop detection.
+///
+/// Tracks the median speed of the most recent 24 *normal* cells so that:
+/// - Gradual HDD inner-track speed decline adapts smoothly with zero false positives;
+/// - Sudden NAND/LDPC-retry drop zones stay anchored against the pre-drop healthy baseline
+///   instead of dragging the baseline down during a multi-cell dip.
+struct SpeedBaselineTracker {
+    window: VecDeque<f64>,
+    max_window: usize,
+    min_warmup: usize,
+    min_baseline_mb_s: f64,
+}
+
+impl SpeedBaselineTracker {
+    fn new() -> Self {
+        Self {
+            window: VecDeque::with_capacity(24),
+            max_window: 24,
+            min_warmup: 5,
+            min_baseline_mb_s: 10.0,
+        }
+    }
+
+    fn baseline(&self) -> Option<f64> {
+        if self.window.len() < self.min_warmup {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.window.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let mid = sorted.len() / 2;
+        let med = if sorted.len() % 2 == 1 {
+            sorted[mid]
+        } else {
+            0.5 * (sorted[mid - 1] + sorted[mid])
+        };
+        if med >= self.min_baseline_mb_s {
+            Some(med)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some((baseline_mb_s, drop_percent))` if `mb_s` plunged by at least `drop_pct`%
+    /// relative to the current healthy rolling median baseline.
+    fn check_drop(&self, mb_s: f64, drop_pct: f64) -> Option<(f64, f64)> {
+        if drop_pct <= 0.0 || mb_s <= 0.0 {
+            return None;
+        }
+        let base = self.baseline()?;
+        let ratio = (drop_pct / 100.0).clamp(0.05, 0.95);
+        let cutoff = base * (1.0 - ratio);
+        if mb_s < cutoff {
+            let actual_drop = ((1.0 - (mb_s / base)) * 100.0).clamp(0.0, 100.0);
+            Some((base, actual_drop))
+        } else {
+            None
+        }
+    }
+
+    fn record_normal(&mut self, mb_s: f64) {
+        if mb_s <= 0.0 || !mb_s.is_finite() {
+            return;
+        }
+        if self.window.len() >= self.max_window {
+            self.window.pop_front();
+        }
+        self.window.push_back(mb_s);
+    }
+}
+
 /// Core HD Tune Pro surface scanner (works on raw `/dev/rdiskN`, `\\.\PhysicalDriveN`, or test image files).
 #[allow(clippy::too_many_arguments)]
 fn execute_surface_scan<C, E>(
@@ -356,6 +429,7 @@ fn execute_surface_scan<C, E>(
     grid_count: usize,
     quick_scan: bool,
     slow_threshold_mb_s: f64,
+    speed_drop_pct: f64,
     is_cancelled: C,
     emit: &E,
 ) where
@@ -381,13 +455,19 @@ fn execute_surface_scan<C, E>(
     });
     emit(&ScanEvent::Log {
         msg: format!(
-            "开始扫描 {}：范围 {} ~ {}（共 {}），{} 格，每格 {}",
+            "开始扫描 {}：范围 {} ~ {}（共 {}），{} 格，每格 {}（慢速阈值 < {:.1} MB/s，突发掉速预警 {}）",
             dev_label,
             format_bytes(start_offset),
             format_bytes(end_offset),
             format_bytes_decimal(scan_bytes),
             actual_grid,
-            format_bytes(cell_bytes)
+            format_bytes(cell_bytes),
+            slow_threshold_mb_s,
+            if speed_drop_pct > 0.0 {
+                format!("≥ {:.0}%", speed_drop_pct)
+            } else {
+                "已关闭".to_string()
+            }
         ),
     });
 
@@ -395,8 +475,10 @@ fn execute_surface_scan<C, E>(
     let mut total_bytes_read: u64 = 0;
     let mut good_blocks = 0usize;
     let mut slow_blocks = 0usize;
+    let mut drop_blocks = 0usize;
     let mut bad_blocks = 0usize;
     let mut last_curve_time = Instant::now();
+    let mut baseline_tracker = SpeedBaselineTracker::new();
 
     if quick_scan {
         // ---- HD Tune Pro Quick Scan: read aligned 1 MiB sample at every grid cell ----
@@ -409,8 +491,8 @@ fn execute_surface_scan<C, E>(
                 emit(&ScanEvent::Done {
                     verdict: Verdict::Cancelled {
                         summary: format!(
-                            "快速错误扫描已停止：已扫 {}/{} 格（正常 {} / 慢速 {} / 坏道 {}）。",
-                            cell_idx, actual_grid, good_blocks, slow_blocks, bad_blocks
+                            "快速错误扫描已停止：已扫 {}/{} 格（正常 {} / 慢速 {} / 突发掉速 {} / 坏道 {}）。",
+                            cell_idx, actual_grid, good_blocks, slow_blocks, drop_blocks, bad_blocks
                         ),
                     },
                 });
@@ -431,7 +513,10 @@ fn execute_surface_scan<C, E>(
                     total_bytes_read += aligned_sample as u64;
                     if mb_s < slow_threshold_mb_s {
                         slow_blocks += 1;
-                        let reason = format!("读取偏慢 ({:.2} MB/s，低于阈值 {:.1} MB/s)", mb_s, slow_threshold_mb_s);
+                        let reason = format!(
+                            "读取偏慢 ({:.2} MB/s，低于阈值 {:.1} MB/s)",
+                            mb_s, slow_threshold_mb_s
+                        );
                         let entry = BadSectorEntry {
                             block_index: cell_idx,
                             offset_bytes: off,
@@ -441,7 +526,34 @@ fn execute_surface_scan<C, E>(
                             reason: reason.clone(),
                         };
                         (BlockState::Slow, Some(reason), Some(entry))
+                    } else if let Some((base, pct)) = baseline_tracker.check_drop(mb_s, speed_drop_pct)
+                    {
+                        drop_blocks += 1;
+                        let reason = format!(
+                            "突发掉速：{:.2} MB/s（较正常基准 {:.1} MB/s 骤降 {:.0}%）",
+                            mb_s, base, pct
+                        );
+                        if drop_blocks <= 30 {
+                            emit(&ScanEvent::Log {
+                                msg: format!(
+                                    "🟠 区块 #{} | 偏移 {} — {}",
+                                    cell_idx + 1,
+                                    format_bytes(off),
+                                    reason
+                                ),
+                            });
+                        }
+                        let entry = BadSectorEntry {
+                            block_index: cell_idx,
+                            offset_bytes: off,
+                            lba_512: off / 512,
+                            speed_mb_s: mb_s,
+                            is_hard_error: false,
+                            reason: reason.clone(),
+                        };
+                        (BlockState::SpeedDrop, Some(reason), Some(entry))
                     } else {
+                        baseline_tracker.record_normal(mb_s);
                         good_blocks += 1;
                         (BlockState::Good, None, None)
                     }
@@ -478,7 +590,12 @@ fn execute_surface_scan<C, E>(
             } else {
                 None
             };
-            let emit_curve = last_curve_time.elapsed().as_millis() >= 60 || cell_idx + 1 == actual_grid;
+            let is_anomaly = matches!(
+                state,
+                BlockState::SpeedDrop | BlockState::Slow | BlockState::Bad
+            );
+            let emit_curve =
+                is_anomaly || last_curve_time.elapsed().as_millis() >= 60 || cell_idx + 1 == actual_grid;
             if emit_curve {
                 last_curve_time = Instant::now();
             }
@@ -528,14 +645,17 @@ fn execute_surface_scan<C, E>(
             let mut cell_hard_errors: usize = 0;
             let mut first_err_offset: Option<u64> = None;
             let mut first_err_msg = String::new();
+            let mut min_chunk_mb_s = f64::MAX;
+            let mut min_chunk_dt = 0.0f64;
+            let mut min_chunk_off = cell_start;
 
             while pos < cell_end {
                 if is_cancelled() {
                     emit(&ScanEvent::Done {
                         verdict: Verdict::Cancelled {
                             summary: format!(
-                                "完整错误扫描已停止：已扫 {}/{} 格（正常 {} / 慢速 {} / 坏道 {}）。",
-                                cell_idx, actual_grid, good_blocks, slow_blocks, bad_blocks
+                                "完整错误扫描已停止：已扫 {}/{} 格（正常 {} / 慢速 {} / 突发掉速 {} / 坏道 {}）。",
+                                cell_idx, actual_grid, good_blocks, slow_blocks, drop_blocks, bad_blocks
                             ),
                         },
                     });
@@ -549,11 +669,19 @@ fn execute_surface_scan<C, E>(
                     break;
                 }
 
+                let chunk_t0 = Instant::now();
                 let res = dev.read_at(pos, &mut rbuf.as_mut_slice()[..aligned_step]);
+                let chunk_dt = chunk_t0.elapsed().as_secs_f64().max(1e-6);
                 match res {
                     Ok(()) => {
                         cell_read += aligned_step as u64;
                         total_bytes_read += aligned_step as u64;
+                        let chunk_mb_s = (aligned_step as f64 / (1024.0 * 1024.0)) / chunk_dt;
+                        if chunk_mb_s < min_chunk_mb_s {
+                            min_chunk_mb_s = chunk_mb_s;
+                            min_chunk_dt = chunk_dt;
+                            min_chunk_off = pos;
+                        }
                     }
                     Err(_) => {
                         // Drill down at 64 KiB granularity to pinpoint exact bad LBA!
@@ -584,6 +712,7 @@ fn execute_surface_scan<C, E>(
 
             let cell_dt = cell_t0.elapsed().as_secs_f64().max(1e-6);
             let cell_mb_s = (cell_read as f64 / (1024.0 * 1024.0)) / cell_dt;
+            let mut curve_speed = cell_mb_s;
             let (state, note, bad_entry) = if cell_hard_errors > 0 {
                 bad_blocks += 1;
                 let bad_off = first_err_offset.unwrap_or(cell_start);
@@ -626,7 +755,71 @@ fn execute_surface_scan<C, E>(
                     reason: reason.clone(),
                 };
                 (BlockState::Slow, Some(reason), Some(entry))
+            } else if let Some((base, pct)) = baseline_tracker.check_drop(cell_mb_s, speed_drop_pct)
+            {
+                drop_blocks += 1;
+                let reason = format!(
+                    "突发掉速：均速 {:.2} MB/s（较正常基准 {:.1} MB/s 骤降 {:.0}%）",
+                    cell_mb_s, base, pct
+                );
+                if drop_blocks <= 30 {
+                    emit(&ScanEvent::Log {
+                        msg: format!(
+                            "🟠 区块 #{} | 偏移 {} — {}",
+                            cell_idx + 1,
+                            format_bytes(cell_start),
+                            reason
+                        ),
+                    });
+                }
+                let entry = BadSectorEntry {
+                    block_index: cell_idx,
+                    offset_bytes: cell_start,
+                    lba_512: cell_start / 512,
+                    speed_mb_s: cell_mb_s,
+                    is_hard_error: false,
+                    reason: reason.clone(),
+                };
+                (BlockState::SpeedDrop, Some(reason), Some(entry))
+            } else if min_chunk_mb_s < f64::MAX
+                && min_chunk_dt >= 0.04
+                && baseline_tracker
+                    .check_drop(min_chunk_mb_s, speed_drop_pct)
+                    .is_some()
+            {
+                // Catch sharp localized 2 MiB NAND stalls inside a large cell that would otherwise
+                // be averaged away by surrounding fast chunks!
+                let (base, pct) = baseline_tracker
+                    .check_drop(min_chunk_mb_s, speed_drop_pct)
+                    .unwrap();
+                drop_blocks += 1;
+                curve_speed = min_chunk_mb_s;
+                let reason = format!(
+                    "突发掉速：局部最低 {:.2} MB/s / 均速 {:.1} MB/s（较基准 {:.1} MB/s 骤降 {:.0}%）",
+                    min_chunk_mb_s, cell_mb_s, base, pct
+                );
+                if drop_blocks <= 30 {
+                    emit(&ScanEvent::Log {
+                        msg: format!(
+                            "🟠 区块 #{} | 局部偏移 {} (LBA {}) — {}",
+                            cell_idx + 1,
+                            format_bytes(min_chunk_off),
+                            min_chunk_off / 512,
+                            reason
+                        ),
+                    });
+                }
+                let entry = BadSectorEntry {
+                    block_index: cell_idx,
+                    offset_bytes: min_chunk_off,
+                    lba_512: min_chunk_off / 512,
+                    speed_mb_s: min_chunk_mb_s,
+                    is_hard_error: false,
+                    reason: reason.clone(),
+                };
+                (BlockState::SpeedDrop, Some(reason), Some(entry))
             } else {
+                baseline_tracker.record_normal(cell_mb_s);
                 good_blocks += 1;
                 (BlockState::Good, None, None)
             };
@@ -636,7 +829,12 @@ fn execute_surface_scan<C, E>(
             let prog = (cell_idx + 1) as f32 / actual_grid as f32;
             let rem_mb = scan_bytes.saturating_sub(total_bytes_read) as f64 / (1024.0 * 1024.0);
             let eta = if avg_r > 0.1 { Some(rem_mb / avg_r) } else { None };
-            let emit_curve = last_curve_time.elapsed().as_millis() >= 100 || cell_idx + 1 == actual_grid;
+            let is_anomaly = matches!(
+                state,
+                BlockState::SpeedDrop | BlockState::Slow | BlockState::Bad
+            );
+            let emit_curve =
+                is_anomaly || last_curve_time.elapsed().as_millis() >= 100 || cell_idx + 1 == actual_grid;
             if emit_curve {
                 last_curve_time = Instant::now();
             }
@@ -644,16 +842,16 @@ fn execute_surface_scan<C, E>(
             emit(&ScanEvent::CellUpdate {
                 index: cell_idx,
                 state,
-                read_mb_s: cell_mb_s as f32,
+                read_mb_s: curve_speed as f32,
                 progress: prog,
                 bytes_scanned: total_bytes_read,
-                current_mb_s: cell_mb_s,
+                current_mb_s: curve_speed,
                 avg_read_mb_s: avg_r,
                 eta_secs: eta,
                 curve_pt: if emit_curve {
                     Some(SpeedSample {
                         x: cell_start as f64 / GIB as f64,
-                        mb_per_sec: cell_mb_s,
+                        mb_per_sec: curve_speed,
                     })
                 } else {
                     None
@@ -664,30 +862,32 @@ fn execute_surface_scan<C, E>(
         }
     }
 
-    let total_checked = (good_blocks + slow_blocks + bad_blocks).max(1);
+    let total_checked = (good_blocks + slow_blocks + drop_blocks + bad_blocks).max(1);
     let damaged_pct = (bad_blocks as f64 / total_checked as f64) * 100.0;
     let verdict = if bad_blocks > 0 {
         Verdict::BadBlocks {
             verified_bytes: total_bytes_read,
             bad_count: bad_blocks,
-            slow_count: slow_blocks,
+            slow_count: slow_blocks + drop_blocks,
             summary: format!(
-                "HD Tune Pro 错误扫描发现坏道！共扫描 {} 格（实读 {}）：损坏 {} 格 ({:.2}%)，慢速预警 {} 格，正常 {} 格。请立即备份重要数据！",
+                "HD Tune Pro 错误扫描发现坏道！共扫描 {} 格（实读 {}）：损坏 {} 格 ({:.2}%)，突发掉速 {} 格，慢速预警 {} 格，正常 {} 格。请立即备份重要数据！",
                 total_checked,
                 format_bytes(total_bytes_read),
                 bad_blocks,
                 damaged_pct,
+                drop_blocks,
                 slow_blocks,
                 good_blocks
             ),
         }
-    } else if slow_blocks > 0 {
+    } else if slow_blocks > 0 || drop_blocks > 0 {
         Verdict::Healthy {
             verified_bytes: total_bytes_read,
             summary: format!(
-                "错误扫描完成（无硬坏道，损坏率 0.0%）：共扫描 {} 格（实读 {}），发现 {} 格读取偏慢预警，其余 {} 格完全健康。",
+                "错误扫描完成（无硬坏道，损坏率 0.0%）：共扫描 {} 格（实读 {}），发现突发掉速 {} 格、慢速预警 {} 格，其余 {} 格完全健康（可前往「🛠 坏块维修」刷新或屏蔽掉速区）。",
                 total_checked,
                 format_bytes(total_bytes_read),
+                drop_blocks,
                 slow_blocks,
                 good_blocks
             ),
@@ -696,7 +896,7 @@ fn execute_surface_scan<C, E>(
         Verdict::Healthy {
             verified_bytes: total_bytes_read,
             summary: format!(
-                "HD Tune Pro 错误扫描 100% 健康通过！损坏率 0.0%（共扫描 {} 格，覆盖范围 {}，零坏道、零慢速块）。",
+                "HD Tune Pro 错误扫描 100% 健康通过！损坏率 0.0%（共扫描 {} 格，覆盖范围 {}，零坏道、零突发掉速、零慢速块）。",
                 total_checked,
                 format_bytes_decimal(scan_bytes)
             ),
@@ -705,8 +905,8 @@ fn execute_surface_scan<C, E>(
 
     emit(&ScanEvent::Log {
         msg: format!(
-            "错误扫描结束：正常 {} | 慢速 {} | 坏道 {}（损坏率 {:.2}%）",
-            good_blocks, slow_blocks, bad_blocks, damaged_pct
+            "错误扫描结束：正常 {} | 突发掉速 {} | 慢速 {} | 坏道 {}（损坏率 {:.2}%）",
+            good_blocks, drop_blocks, slow_blocks, bad_blocks, damaged_pct
         ),
     });
     emit(&ScanEvent::Done { verdict });
@@ -867,12 +1067,13 @@ fn spawn_elevated_scan_worker(
     grid_count: usize,
     quick: bool,
     slow_threshold: f64,
+    speed_drop_pct: f64,
     status_file: &Path,
     cancel_file: &Path,
 ) -> Result<std::process::Child, String> {
     let sh_quote = |s: &str| -> String { format!("'{}'", s.replace('\'', "'\\''")) };
     let inner_cmd = format!(
-        "{} --error-scan-worker {} {} {} {} {} {:.2} {} {}",
+        "{} --error-scan-worker {} {} {} {} {} {:.2} {} {} {:.1}",
         sh_quote(&exe_path.to_string_lossy()),
         sh_quote(raw_path),
         start_offset,
@@ -882,6 +1083,7 @@ fn spawn_elevated_scan_worker(
         slow_threshold,
         sh_quote(&status_file.to_string_lossy()),
         sh_quote(&cancel_file.to_string_lossy()),
+        speed_drop_pct,
     );
     let escaped = inner_cmd.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!(
@@ -904,6 +1106,7 @@ fn spawn_elevated_scan_worker(
     grid_count: usize,
     quick: bool,
     slow_threshold: f64,
+    speed_drop_pct: f64,
     status_file: &Path,
     cancel_file: &Path,
 ) -> Result<std::process::Child, String> {
@@ -911,7 +1114,7 @@ fn spawn_elevated_scan_worker(
     const CREATE_NO_WINDOW: u32 = 0x08000000;
 
     let args_str = format!(
-        "--error-scan-worker \"{}\" {} {} {} {} {:.2} \"{}\" \"{}\"",
+        "--error-scan-worker \"{}\" {} {} {} {} {:.2} \"{}\" \"{}\" {:.1}",
         raw_path,
         start_offset,
         end_offset,
@@ -919,7 +1122,8 @@ fn spawn_elevated_scan_worker(
         if quick { "1" } else { "0" },
         slow_threshold,
         status_file.display(),
-        cancel_file.display()
+        cancel_file.display(),
+        speed_drop_pct
     );
     let ps = format!(
         "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait -WindowStyle Hidden",
@@ -943,6 +1147,7 @@ fn spawn_elevated_scan_worker(
     grid_count: usize,
     quick: bool,
     slow_threshold: f64,
+    speed_drop_pct: f64,
     status_file: &Path,
     cancel_file: &Path,
 ) -> Result<std::process::Child, String> {
@@ -957,6 +1162,7 @@ fn spawn_elevated_scan_worker(
             &format!("{:.2}", slow_threshold),
             &status_file.to_string_lossy(),
             &cancel_file.to_string_lossy(),
+            &format!("{:.1}", speed_drop_pct),
         ])
         .spawn()
         .map_err(|e| format!("启动错误扫描进程失败: {}", e))
@@ -976,6 +1182,10 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
     let slow_threshold: f64 = args[5].parse().unwrap_or(5.0);
     let status_path = PathBuf::from(&args[6]);
     let cancel_path = PathBuf::from(&args[7]);
+    let speed_drop_pct: f64 = args
+        .get(8)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(50.0);
 
     let emit = |ev: &ScanEvent| {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&status_path) {
@@ -1017,6 +1227,7 @@ pub fn run_cli_worker(args: &[String]) -> i32 {
         grid_count,
         quick,
         slow_threshold,
+        speed_drop_pct,
         || cancel_path.exists(),
         &emit,
     );
@@ -1046,7 +1257,7 @@ mod tests {
                 *done_verdict.borrow_mut() = Some(verdict.clone());
             }
         };
-        execute_surface_scan(&mut dev, "mock_quick", 0, size, 16, true, 0.01, || false, &emit);
+        execute_surface_scan(&mut dev, "mock_quick", 0, size, 16, true, 0.01, 50.0, || false, &emit);
         assert!(matches!(&*done_verdict.borrow(), Some(Verdict::Healthy { .. })));
 
         // Test Full Scan
@@ -1056,9 +1267,42 @@ mod tests {
                 *done_verdict_full.borrow_mut() = Some(verdict.clone());
             }
         };
-        execute_surface_scan(&mut dev, "mock_full", 0, size, 16, false, 0.01, || false, &emit_full);
+        execute_surface_scan(&mut dev, "mock_full", 0, size, 16, false, 0.01, 50.0, || false, &emit_full);
         assert!(matches!(&*done_verdict_full.borrow(), Some(Verdict::Healthy { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speed_baseline_tracker_catches_sudden_drops_and_ignores_hdd_taper() {
+        // 1. Gradual HDD outer->inner taper (200 MB/s -> 100 MB/s over 100 cells): ZERO false drops!
+        let mut hdd = SpeedBaselineTracker::new();
+        for i in 0..100 {
+            let speed = 200.0 - (i as f64);
+            assert!(
+                hdd.check_drop(speed, 50.0).is_none(),
+                "Gradual HDD taper at cell {} ({:.1} MB/s) must not trigger false drop",
+                i,
+                speed
+            );
+            hdd.record_normal(speed);
+        }
+
+        // 2. USB 3.0 drive at ~120 MB/s suddenly plunges to 30 MB/s for 15 cells, then recovers
+        let mut usb = SpeedBaselineTracker::new();
+        for _ in 0..10 {
+            usb.record_normal(120.0);
+        }
+        for i in 0..15 {
+            let hit = usb
+                .check_drop(30.0, 50.0)
+                .expect("sustained 75% sudden drop must stay flagged across entire dip zone");
+            assert!((hit.0 - 120.0).abs() < 1.0, "baseline stayed anchored at 120 MB/s (cell {})", i);
+            assert!((hit.1 - 75.0).abs() < 1.0);
+        }
+        // Recovery back to 118 MB/s clears immediately
+        assert!(usb.check_drop(118.0, 50.0).is_none());
+        // Disabled threshold (0%) never flags
+        assert!(usb.check_drop(15.0, 0.0).is_none());
     }
 }
