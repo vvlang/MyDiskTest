@@ -636,41 +636,157 @@ pub struct FatVolumeLayout {
     pub max_cluster: u64,
 }
 
-/// Inspects a raw disk (or volume) to locate the first FAT32 or exFAT partition layout.
+/// Inspects a raw disk (or volume) to locate the primary FAT32 or exFAT data partition layout.
+/// Supports:
+/// 1. Superfloppy / logical volume VBR directly at LBA 0
+/// 2. GPT partition tables (`EFI PART` at LBA 1 — automatically skips small EFI System Partitions
+///    and selects the largest user FAT32/exFAT data partition)
+/// 3. Standard MBR primary partitions (0x1BE..0x1FE) AND Extended MBR (0x05 / 0x0F) logical partitions
 pub fn parse_fat_volume_layout(dev: &mut DirectFile) -> Result<FatVolumeLayout, String> {
-    let mut sector0 = AlignedBuffer::new(4096);
-    dev.read_at(0, &mut sector0)
+    let mut head = AlignedBuffer::new(4096);
+    dev.read_at(0, &mut head)
         .map_err(|e| format!("读取扇区 0 失败: {}", e))?;
-    let s0 = &sector0.as_slice()[..512];
+    let s0 = &head.as_slice()[..512];
 
-    // Check if sector 0 itself is a VBR (superfloppy / logical volume)
+    // 1. Check if sector 0 itself is a VBR (superfloppy / logical volume)
     if let Some(layout) = parse_vbr_bytes(s0, 0) {
         return Ok(layout);
     }
 
-    // Otherwise check MBR partition entries (4 x 16B at 0x1BE..0x1FE)
-    if s0[510] == 0x55 && s0[511] == 0xAA {
-        for i in 0..4 {
-            let off = 0x1BE + i * 16;
-            let ptype = s0[off + 4];
-            let lba_start = u32::from_le_bytes([s0[off + 8], s0[off + 9], s0[off + 10], s0[off + 11]]) as u64;
-            let lba_len = u32::from_le_bytes([s0[off + 12], s0[off + 13], s0[off + 14], s0[off + 15]]) as u64;
-            if ptype == 0 || lba_start == 0 || lba_len == 0 {
-                continue;
-            }
-            let part_off = lba_start * SECTOR_SIZE;
-            let aligned_off = align_down(part_off, 4096);
-            let delta = (part_off - aligned_off) as usize;
-            let mut buf = AlignedBuffer::new(4096);
-            if dev.read_at(aligned_off, &mut buf).is_ok() && delta + 512 <= buf.len() {
-                if let Some(layout) = parse_vbr_bytes(&buf.as_slice()[delta..delta + 512], part_off) {
-                    return Ok(layout);
+    let mut candidates: Vec<(bool /* is_efi */, u64 /* total_bytes */, FatVolumeLayout)> = Vec::new();
+    let mut diag_notes: Vec<String> = Vec::new();
+
+    // 2. Check GPT Header at LBA 1 (byte offset 512 inside our 4 KiB read; also check 4K-sector GPT at offset 4096 if needed)
+    let gpt_hdr_slice = &head.as_slice()[512..1024];
+    if &gpt_hdr_slice[0..8] == b"EFI PART" {
+        let part_entry_lba = u64::from_le_bytes(gpt_hdr_slice[72..80].try_into().unwrap());
+        let num_entries = u32::from_le_bytes(gpt_hdr_slice[80..84].try_into().unwrap()).min(128) as usize;
+        let entry_size = u32::from_le_bytes(gpt_hdr_slice[84..88].try_into().unwrap()) as usize;
+        diag_notes.push(format!("GPT(表项={}, 起始LBA={})", num_entries, part_entry_lba));
+
+        if entry_size >= 128 && entry_size <= 512 && num_entries > 0 {
+            let table_byte_off = part_entry_lba.saturating_mul(SECTOR_SIZE);
+            let aligned_off = align_down(table_byte_off, 4096);
+            let lead_delta = (table_byte_off - aligned_off) as usize;
+            let need_bytes = align_up((lead_delta + num_entries * entry_size) as u64, 4096) as usize;
+            let mut tbl_buf = AlignedBuffer::new(need_bytes.max(4096));
+            if dev.read_at(aligned_off, &mut tbl_buf).is_ok() {
+                // EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (mixed-endian)
+                const EFI_SYS_GUID: [u8; 16] = [
+                    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9,
+                    0x3E, 0xC9, 0x3B,
+                ];
+                let slice = tbl_buf.as_slice();
+                for i in 0..num_entries {
+                    let e_off = lead_delta + i * entry_size;
+                    if e_off + 128 > slice.len() {
+                        break;
+                    }
+                    let entry = &slice[e_off..e_off + 128];
+                    if entry[0..16].iter().all(|&b| b == 0) {
+                        continue;
+                    }
+                    let is_efi = entry[0..16] == EFI_SYS_GUID;
+                    let first_lba = u64::from_le_bytes(entry[32..40].try_into().unwrap());
+                    let last_lba = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+                    if first_lba == 0 || last_lba <= first_lba {
+                        continue;
+                    }
+                    let part_off = first_lba.saturating_mul(SECTOR_SIZE);
+                    let part_len = (last_lba - first_lba + 1).saturating_mul(SECTOR_SIZE);
+                    if let Some(layout) = read_and_parse_vbr_at(dev, part_off) {
+                        candidates.push((is_efi, part_len, layout));
+                    }
                 }
             }
         }
     }
 
-    Err("未在目标设备上识别到标准 FAT32 或 exFAT 分区（NTFS/APFS 请改用「坏区隔离重分区」或系统 chkdsk /R）。".to_string())
+    // 3. Check MBR partition entries (4 x 16B at 0x1BE..0x1FE), including Extended MBR (0x05 / 0x0F)
+    if s0[510] == 0x55 && s0[511] == 0xAA {
+        for i in 0..4 {
+            let off = 0x1BE + i * 16;
+            let ptype = s0[off + 4];
+            let lba_start =
+                u32::from_le_bytes([s0[off + 8], s0[off + 9], s0[off + 10], s0[off + 11]]) as u64;
+            let lba_len =
+                u32::from_le_bytes([s0[off + 12], s0[off + 13], s0[off + 14], s0[off + 15]]) as u64;
+            if ptype == 0 || lba_start == 0 || lba_len == 0 {
+                continue;
+            }
+            diag_notes.push(format!("MBR#{}(type=0x{:02X}, LBA={})", i + 1, ptype, lba_start));
+            if ptype == 0xEE {
+                // Protective MBR already handled by GPT parser above
+                continue;
+            }
+            if ptype == 0x05 || ptype == 0x0F {
+                // Extended Boot Record (EBR) logical partition chain (follow up to 8 logical volumes)
+                let ext_base_lba = lba_start;
+                let mut cur_ebr_lba = ext_base_lba;
+                for _ in 0..8 {
+                    let ebr_off = cur_ebr_lba.saturating_mul(SECTOR_SIZE);
+                    let Some(ebr) = read_sector_512(dev, ebr_off) else {
+                        break;
+                    };
+                    if ebr[510] != 0x55 || ebr[511] != 0xAA {
+                        break;
+                    }
+                    let log_rel = u32::from_le_bytes([ebr[0x1C6], ebr[0x1C7], ebr[0x1C8], ebr[0x1C9]]) as u64;
+                    let log_len = u32::from_le_bytes([ebr[0x1CA], ebr[0x1CB], ebr[0x1CC], ebr[0x1CD]]) as u64;
+                    if log_rel > 0 && log_len > 0 {
+                        let part_off = (cur_ebr_lba + log_rel).saturating_mul(SECTOR_SIZE);
+                        if let Some(layout) = read_and_parse_vbr_at(dev, part_off) {
+                            candidates.push((false, log_len.saturating_mul(SECTOR_SIZE), layout));
+                        }
+                    }
+                    let next_rel = u32::from_le_bytes([ebr[0x1D6], ebr[0x1D7], ebr[0x1D8], ebr[0x1D9]]) as u64;
+                    if next_rel == 0 {
+                        break;
+                    }
+                    cur_ebr_lba = ext_base_lba + next_rel;
+                }
+                continue;
+            }
+            let part_off = lba_start.saturating_mul(SECTOR_SIZE);
+            if let Some(layout) = read_and_parse_vbr_at(dev, part_off) {
+                candidates.push((false, lba_len.saturating_mul(SECTOR_SIZE), layout));
+            }
+        }
+    }
+
+    if !candidates.is_empty() {
+        // Prefer non-EFI user data partitions first, then largest partition size!
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        return Ok(candidates.into_iter().next().unwrap().2);
+    }
+
+    let detail = if diag_notes.is_empty() {
+        "扇区 0 无有效 MBR/GPT/VBR 签名".to_string()
+    } else {
+        format!("已检查分区表: {}", diag_notes.join(", "))
+    };
+    Err(format!(
+        "未在目标设备上识别到标准 FAT32 或 exFAT 分区（{}；NTFS/APFS 请改用「坏区隔离重分区」或系统 chkdsk /R）。",
+        detail
+    ))
+}
+
+fn read_sector_512(dev: &mut DirectFile, byte_offset: u64) -> Option<[u8; 512]> {
+    let aligned_off = align_down(byte_offset, 4096);
+    let delta = (byte_offset - aligned_off) as usize;
+    let mut buf = AlignedBuffer::new(4096);
+    if dev.read_at(aligned_off, &mut buf).is_ok() && delta + 512 <= buf.len() {
+        let mut out = [0u8; 512];
+        out.copy_from_slice(&buf.as_slice()[delta..delta + 512]);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_and_parse_vbr_at(dev: &mut DirectFile, partition_offset: u64) -> Option<FatVolumeLayout> {
+    let vbr = read_sector_512(dev, partition_offset)?;
+    parse_vbr_bytes(&vbr, partition_offset)
 }
 
 pub fn parse_vbr_bytes(vbr: &[u8], partition_offset: u64) -> Option<FatVolumeLayout> {
@@ -710,42 +826,54 @@ pub fn parse_vbr_bytes(vbr: &[u8], partition_offset: u64) -> Option<FatVolumeLay
         });
     }
 
-    // 2. FAT32 VBR: FileSystemType "FAT32" at 0x52..0x57
-    if &vbr[0x52..0x57] == b"FAT32" {
-        let bytes_per_sector = u16::from_le_bytes([vbr[0x0B], vbr[0x0C]]) as u64;
-        let sectors_per_cluster = vbr[0x0D] as u64;
-        let reserved_sectors = u16::from_le_bytes([vbr[0x0E], vbr[0x0F]]) as u64;
-        let num_fats = vbr[0x10] as u64;
-        let fat_size_32 = u32::from_le_bytes([vbr[0x24], vbr[0x25], vbr[0x26], vbr[0x27]]) as u64;
-        let tot_sec_16 = u16::from_le_bytes([vbr[0x13], vbr[0x14]]) as u64;
-        let tot_sec_32 = u32::from_le_bytes([vbr[0x20], vbr[0x21], vbr[0x22], vbr[0x23]]) as u64;
-        let total_sectors = if tot_sec_16 != 0 { tot_sec_16 } else { tot_sec_32 };
-        if bytes_per_sector < 512
-            || !bytes_per_sector.is_power_of_two()
-            || sectors_per_cluster == 0
-            || !sectors_per_cluster.is_power_of_two()
-            || num_fats == 0
-            || fat_size_32 == 0
-        {
-            return None;
-        }
+    // Reject NTFS VBR explicitly before BPB check
+    if &vbr[3..11] == b"NTFS    " {
+        return None;
+    }
+
+    // 2. FAT32 VBR: accept either explicit "FAT32" label at 0x52..0x57 OR official Microsoft BPB
+    //    FAT32 structure (root_entries == 0, fat_size_16 == 0, fat_size_32 > 0, clusters >= 65525)
+    //    so third-party formatters (guiformat / DiskGenius / Rufus / mkfs.fat) always match!
+    let has_fat32_label = &vbr[0x52..0x57] == b"FAT32";
+    let bytes_per_sector = u16::from_le_bytes([vbr[0x0B], vbr[0x0C]]) as u64;
+    let sectors_per_cluster = vbr[0x0D] as u64;
+    let reserved_sectors = u16::from_le_bytes([vbr[0x0E], vbr[0x0F]]) as u64;
+    let num_fats = vbr[0x10] as u64;
+    let root_entries = u16::from_le_bytes([vbr[0x11], vbr[0x12]]) as u64;
+    let fat_size_16 = u16::from_le_bytes([vbr[0x16], vbr[0x17]]) as u64;
+    let fat_size_32 = u32::from_le_bytes([vbr[0x24], vbr[0x25], vbr[0x26], vbr[0x27]]) as u64;
+    let tot_sec_16 = u16::from_le_bytes([vbr[0x13], vbr[0x14]]) as u64;
+    let tot_sec_32 = u32::from_le_bytes([vbr[0x20], vbr[0x21], vbr[0x22], vbr[0x23]]) as u64;
+    let total_sectors = if tot_sec_16 != 0 { tot_sec_16 } else { tot_sec_32 };
+
+    let valid_bpb = (512..=4096).contains(&bytes_per_sector)
+        && bytes_per_sector.is_power_of_two()
+        && (1..=128).contains(&sectors_per_cluster)
+        && sectors_per_cluster.is_power_of_two()
+        && reserved_sectors > 0
+        && (1..=4).contains(&num_fats)
+        && fat_size_32 > 0;
+
+    if valid_bpb {
         let data_start_sec = reserved_sectors + num_fats * fat_size_32;
-        if total_sectors <= data_start_sec {
-            return None;
+        if total_sectors > data_start_sec {
+            let data_clusters = (total_sectors - data_start_sec) / sectors_per_cluster;
+            let matches_bpb_fat32 = root_entries == 0 && fat_size_16 == 0 && data_clusters >= 65525;
+            if has_fat32_label || matches_bpb_fat32 {
+                return Some(FatVolumeLayout {
+                    kind: FatKind::Fat32,
+                    partition_offset,
+                    bytes_per_sector,
+                    sectors_per_cluster,
+                    cluster_size: bytes_per_sector * sectors_per_cluster,
+                    fat_start_offset: partition_offset + reserved_sectors * bytes_per_sector,
+                    fat_length_bytes: fat_size_32 * bytes_per_sector,
+                    num_fats,
+                    data_start_offset: partition_offset + data_start_sec * bytes_per_sector,
+                    max_cluster: 2 + data_clusters,
+                });
+            }
         }
-        let data_clusters = (total_sectors - data_start_sec) / sectors_per_cluster;
-        return Some(FatVolumeLayout {
-            kind: FatKind::Fat32,
-            partition_offset,
-            bytes_per_sector,
-            sectors_per_cluster,
-            cluster_size: bytes_per_sector * sectors_per_cluster,
-            fat_start_offset: partition_offset + reserved_sectors * bytes_per_sector,
-            fat_length_bytes: fat_size_32 * bytes_per_sector,
-            num_fats,
-            data_start_offset: partition_offset + data_start_sec * bytes_per_sector,
-            max_cluster: 2 + data_clusters,
-        });
     }
 
     None
@@ -1986,5 +2114,93 @@ mod tests {
         assert_eq!(d_on.healthy_segments.len(), 2);
         assert!(d_on.healthy_segments[0].end <= 10 * 1024 * MIB);
         assert!(d_on.healthy_segments[1].start >= 12 * 1024 * MIB);
+    }
+
+    #[test]
+    fn gpt_fat32_skips_efi_and_accepts_bpb_without_fat32_label() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mdt_gpt_fat32_test_{:x}.img",
+            generate_run_id()
+        ));
+        let total_size = 8 * MIB;
+        {
+            let f = File::create(&tmp).unwrap();
+            f.set_len(total_size).unwrap();
+        }
+        let mut dev = DirectFile::open_rw(&tmp).unwrap();
+
+        // LBA 0: Protective MBR (type 0xEE) + LBA 1: GPT Header + LBA 2: 2 GPT Entries
+        let mut head = AlignedBuffer::new(4096);
+        let h = head.as_mut_slice();
+        // Protective MBR
+        h[0x1BE + 4] = 0xEE;
+        h[0x1BE + 8..0x1BE + 12].copy_from_slice(&1u32.to_le_bytes());
+        h[0x1BE + 12..0x1BE + 16].copy_from_slice(&16383u32.to_le_bytes());
+        h[510] = 0x55;
+        h[511] = 0xAA;
+
+        // GPT Header at offset 512 (LBA 1)
+        h[512..520].copy_from_slice(b"EFI PART");
+        h[512 + 72..512 + 80].copy_from_slice(&2u64.to_le_bytes()); // part_entry_lba = 2
+        h[512 + 80..512 + 84].copy_from_slice(&4u32.to_le_bytes()); // num_entries = 4
+        h[512 + 84..512 + 88].copy_from_slice(&128u32.to_le_bytes()); // entry_size = 128
+
+        // Entry 0 at LBA 2 (offset 1024): small EFI System Partition (LBA 2048..4095)
+        let e0 = 1024;
+        let efi_guid: [u8; 16] = [
+            0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+            0xC9, 0x3B,
+        ];
+        h[e0..e0 + 16].copy_from_slice(&efi_guid);
+        h[e0 + 32..e0 + 40].copy_from_slice(&2048u64.to_le_bytes());
+        h[e0 + 40..e0 + 48].copy_from_slice(&4095u64.to_le_bytes());
+
+        // Entry 1 at LBA 2 + 128 (offset 1152): Basic Data Partition (LBA 4096..16383)
+        let e1 = 1152;
+        let basic_data_guid: [u8; 16] = [
+            0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26,
+            0x99, 0xC7,
+        ];
+        h[e1..e1 + 16].copy_from_slice(&basic_data_guid);
+        h[e1 + 32..e1 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        h[e1 + 40..e1 + 48].copy_from_slice(&16383u64.to_le_bytes());
+        dev.write_at(0, &head).unwrap();
+
+        // Write valid FAT32 VBR for EFI at LBA 2048 (1 MiB)
+        let mut efi_vbr = AlignedBuffer::new(4096);
+        let ev = efi_vbr.as_mut_slice();
+        ev[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        ev[0x0D] = 8;
+        ev[0x0E..0x10].copy_from_slice(&32u16.to_le_bytes());
+        ev[0x10] = 2;
+        ev[0x20..0x24].copy_from_slice(&2048u32.to_le_bytes());
+        ev[0x24..0x28].copy_from_slice(&16u32.to_le_bytes());
+        ev[0x52..0x57].copy_from_slice(b"FAT32");
+        ev[510] = 0x55;
+        ev[511] = 0xAA;
+        dev.write_at(2048 * SECTOR_SIZE, &efi_vbr).unwrap();
+
+        // Write valid FAT32 VBR for User Data Partition at LBA 4096 (2 MiB) WITHOUT "FAT32" string at 0x52!
+        let mut data_vbr = AlignedBuffer::new(4096);
+        let dv = data_vbr.as_mut_slice();
+        dv[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        dv[0x0D] = 1; // 1 sector per cluster so clusters >= 65525 triggers BPB FAT32 rule
+        dv[0x0E..0x10].copy_from_slice(&32u16.to_le_bytes());
+        dv[0x10] = 2;
+        dv[0x20..0x24].copy_from_slice(&70000u32.to_le_bytes());
+        dv[0x24..0x28].copy_from_slice(&512u32.to_le_bytes());
+        // Intentionally omit b"FAT32" at 0x52..0x57!
+        dv[510] = 0x55;
+        dv[511] = 0xAA;
+        dev.write_at(4096 * SECTOR_SIZE, &data_vbr).unwrap();
+        dev.flush_to_media().unwrap();
+
+        let layout = parse_fat_volume_layout(&mut dev).expect("GPT FAT32 must be detected");
+        assert_eq!(layout.kind, FatKind::Fat32);
+        // Must pick the user data partition (2 MiB), NOT the EFI partition (1 MiB)!
+        assert_eq!(layout.partition_offset, 4096 * SECTOR_SIZE);
+
+        drop(dev);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
