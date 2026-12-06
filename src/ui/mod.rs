@@ -22,6 +22,8 @@ pub struct MyDiskTestApp {
     disks: Vec<DiskInfo>,
     selected_disk: Option<usize>,
     allow_system_disk: bool,
+    /// Explicit destructive confirmation required before starting Write+Verify Error Scan
+    error_scan_write_confirmed: bool,
     dark_mode: bool,
     config: TestConfig,
     /// When true, displays the ChipGenius-style Controller & NAND Flash inspection tab
@@ -76,6 +78,7 @@ impl MyDiskTestApp {
             disks: Vec::new(),
             selected_disk: None,
             allow_system_disk: false,
+            error_scan_write_confirmed: false,
             dark_mode: true,
             config: TestConfig::default(),
             chip_view_active: false,
@@ -215,7 +218,29 @@ impl MyDiskTestApp {
             self.toast = Some("请先选择要检测的磁盘！".to_string());
             return;
         };
-        if !self.config.mode.is_read_only() {
+        let is_read_only_scan =
+            self.config.mode == TestMode::ErrorScan && !self.config.error_scan_write;
+        if self.config.mode == TestMode::ErrorScan && self.config.error_scan_write {
+            if disk.is_system {
+                self.toast = Some(
+                    "安全拦截：禁止对系统启动盘执行写入模式错误扫描！请切换回「只读模式」。".to_string(),
+                );
+                return;
+            }
+            if !self.error_scan_write_confirmed {
+                self.toast = Some(
+                    "请先勾选确认已备份数据后再开始写入模式错误扫描！".to_string(),
+                );
+                return;
+            }
+            if disk.raw_disk_path.is_none() {
+                self.toast = Some(
+                    "写入模式错误扫描仅支持左侧选中的物理磁盘，不支持自定义文件夹。".to_string(),
+                );
+                return;
+            }
+        }
+        if !is_read_only_scan {
             if disk.is_system && !self.allow_system_disk {
                 self.toast = Some("已拦截系统盘写入测试：如需测试系统盘请先在左侧勾选解锁，或使用纯只读「错误扫描」。".to_string());
                 return;
@@ -311,7 +336,7 @@ impl eframe::App for MyDiskTestApp {
                             .color(Color32::from_rgb(56, 189, 248)),
                     );
                     ui.label(
-                        RichText::new("v1.8.0  •  扩容检测 / 坏块扫描 / 坏块屏蔽维修 / 主控闪存 / 速度基准 / 老化拷机")
+                        RichText::new("v1.8.1  •  扩容检测 / 坏块扫描 / 坏块屏蔽维修 / 主控闪存 / 速度基准 / 老化拷机")
                             .weak()
                             .small(),
                     );
@@ -358,7 +383,7 @@ impl eframe::App for MyDiskTestApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("MyDiskTest Next v1.8.0")
+                        RichText::new("MyDiskTest Next v1.8.1")
                             .small()
                             .weak(),
                     );
@@ -396,6 +421,7 @@ impl eframe::App for MyDiskTestApp {
                     sidebar::SidebarAction::SelectDisk(idx) => {
                         self.selected_disk = Some(idx);
                         self.allow_system_disk = false;
+                        self.error_scan_write_confirmed = false;
                         // Reset explicit repair confirmation & auto shrink value whenever switching disks!
                         self.repair_panel_state.confirm_backup_done = false;
                         self.repair_panel_state.shrink_target_gb = 0.0;
@@ -850,8 +876,53 @@ impl MyDiskTestApp {
                             && self.config.use_raw_lba_probe;
 
                         if self.config.mode == TestMode::ErrorScan {
+                            let sel_is_sys = self
+                                .selected_disk
+                                .and_then(|i| self.disks.get(i))
+                                .map(|d| d.is_system)
+                                .unwrap_or(false);
+                            if sel_is_sys && self.config.error_scan_write {
+                                self.config.error_scan_write = false;
+                                self.error_scan_write_confirmed = false;
+                            }
+
+                            ui.label("扫描模式:");
+                            let mode_text = if self.config.error_scan_write {
+                                "⚠️ 写入+回读校验"
+                            } else {
+                                "🔒 只读扫描"
+                            };
+                            egui::ComboBox::from_id_salt("escan_rw_mode_combo")
+                                .selected_text(mode_text)
+                                .width(135.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.error_scan_write,
+                                            false,
+                                            "🔒 只读扫描（零写入无损）",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.error_scan_write_confirmed = false;
+                                    }
+                                    ui.add_enabled_ui(!sel_is_sys, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.config.error_scan_write,
+                                                true,
+                                                "⚠️ 写入+回读校验（清空数据）",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.error_scan_write_confirmed = false;
+                                        }
+                                    });
+                                });
+                            ui.separator();
+
                             ui.checkbox(&mut self.config.error_scan_quick, "⚡ 快速扫描 (Quick Scan)")
-                                .on_hover_text("与 HD Tune Pro 快速扫描一致：逐格抽取 1 MiB 高速表面直读，几秒~几十秒即可覆盖 TB 级硬盘；取消勾选则逐字节 100% 完整表面扫描。");
+                                .on_hover_text("快速扫描：每格抽测 1 MiB（只读或写入+回读校验），几秒~几十秒覆盖大容量；取消勾选则逐字节 100% 完整表面扫描。");
                             ui.separator();
 
                             ui.label("网格精度:");
@@ -906,13 +977,20 @@ impl MyDiskTestApp {
                                     .suffix("%"),
                             )
                             .on_hover_text(
-                                "当读取速度较当前正常滚动基准骤降达到或超过此比例时，自动标记为橙色【突发掉速】区并记录精确 LBA（设为 0% 关闭）",
+                                "当写入或读取速度较当前正常滚动基准骤降达到或超过此比例时，自动标记为橙色【突发掉速】区并记录精确 LBA（设为 0% 关闭）",
                             );
                             ui.separator();
-                            ui.colored_label(
-                                Color32::from_rgb(52, 211, 153),
-                                "🔒 纯只读零写入",
-                            );
+                            if self.config.error_scan_write {
+                                ui.colored_label(
+                                    Color32::from_rgb(249, 115, 22),
+                                    "⚠️ 破坏性写入校验",
+                                );
+                            } else {
+                                ui.colored_label(
+                                    Color32::from_rgb(52, 211, 153),
+                                    "🔒 纯只读零写入",
+                                );
+                            }
                         } else if raw_mode_active {
                             ui.label("采样探针数:");
                             egui::ComboBox::from_id_salt("probe_count_combo")
@@ -1025,17 +1103,30 @@ impl MyDiskTestApp {
                                 self.stop_test();
                             }
                         } else {
-                            let read_only_mode = self.config.mode.is_read_only();
+                            let read_only_mode = self.config.mode == TestMode::ErrorScan
+                                && !self.config.error_scan_write;
+                            let write_error_scan = self.config.mode == TestMode::ErrorScan
+                                && self.config.error_scan_write;
                             let can_start = self
                                 .selected_disk
                                 .and_then(|i| self.disks.get(i))
                                 .map(|d| {
-                                    read_only_mode
-                                        || (!d.is_read_only && (!d.is_system || self.allow_system_disk))
+                                    if read_only_mode {
+                                        true
+                                    } else if write_error_scan {
+                                        !d.is_system
+                                            && !d.is_read_only
+                                            && d.raw_disk_path.is_some()
+                                            && self.error_scan_write_confirmed
+                                    } else {
+                                        !d.is_read_only && (!d.is_system || self.allow_system_disk)
+                                    }
                                 })
                                 .unwrap_or(false);
 
-                            let btn_text = if read_only_mode {
+                            let btn_text = if write_error_scan {
+                                "▶ 开始写入扫描"
+                            } else if read_only_mode {
                                 "▶ 开始扫描"
                             } else {
                                 "▶ 开始测试"
@@ -1043,13 +1134,15 @@ impl MyDiskTestApp {
                             let start_btn = egui::Button::new(
                                 RichText::new(btn_text).strong().color(Color32::WHITE),
                             )
-                            .fill(if can_start {
-                                Color32::from_rgb(22, 163, 74)
-                            } else {
+                            .fill(if !can_start {
                                 Color32::from_rgb(75, 85, 99)
+                            } else if write_error_scan {
+                                Color32::from_rgb(217, 119, 6)
+                            } else {
+                                Color32::from_rgb(22, 163, 74)
                             })
                             .corner_radius(CornerRadius::same(6))
-                            .min_size(egui::vec2(120.0, 32.0));
+                            .min_size(egui::vec2(128.0, 32.0));
 
                             if ui.add_enabled(can_start, start_btn).clicked() {
                                 self.start_test(ctx);
@@ -1057,6 +1150,30 @@ impl MyDiskTestApp {
                         }
                     });
                 });
+
+                if self.config.mode == TestMode::ErrorScan && self.config.error_scan_write {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 28))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(239, 68, 68)))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(!is_running, |ui| {
+                                    ui.checkbox(
+                                        &mut self.error_scan_write_confirmed,
+                                        RichText::new(
+                                            "⚠️ 我已备份该盘重要数据，确认直接覆写物理扇区进行【写入+回读校验】扫描（所选区间数据将被永久清空，从 0 GB 扫描后需重新格式化）",
+                                        )
+                                        .strong()
+                                        .color(Color32::from_rgb(248, 113, 113)),
+                                    );
+                                });
+                            });
+                        });
+                }
             });
     }
 

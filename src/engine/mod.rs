@@ -45,7 +45,7 @@ impl TestMode {
                 "绕过系统缓存向目标空间写入带校验码的随机数据并逐扇区回读校验，精准排查扩容、坏块、掉速与数据损坏。"
             }
             TestMode::ErrorScan => {
-                "复刻 HD Tune Pro 经典纯只读表面坏道扫描（零写入、绝对不破坏数据）：支持完整扫描与快速扫描、自定义起止 GB 区间、高密度坏道方格图与精确 LBA 坏道坐标定位。"
+                "复刻 HD Tune Pro / Victoria 表面错误扫描：默认纯只读零写入，也支持「写入+回读校验」深度排查写坏块、假容量与写入突发掉速（含快速/完整扫描与自定义起止 GB 区间）。"
             }
             TestMode::Benchmark => {
                 "测量 1MB 持续读写掉速曲线、4KB~4MB 经典多档位数据包梯级读写（ATTO / MyDiskTest 风格）以及 4K 随机 QD1 / QD32 高并发 IOPS 与延迟。"
@@ -56,6 +56,7 @@ impl TestMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_read_only(&self) -> bool {
         matches!(self, TestMode::ErrorScan)
     }
@@ -210,6 +211,9 @@ pub struct TestConfig {
     pub use_raw_lba_probe: bool,
     /// HD Tune Pro Error Scan: Quick Scan checkbox (samples each grid cell instead of reading every byte).
     pub error_scan_quick: bool,
+    /// Error Scan Write+Verify mode (DESTRUCTIVE: overwrites selected physical range & verifies read-back).
+    #[serde(default)]
+    pub error_scan_write: bool,
     /// HD Tune Pro Error Scan: Start offset in GiB (0 = beginning of disk).
     pub error_scan_start_gb: f64,
     /// HD Tune Pro Error Scan: End offset in GiB (0 = full end of disk).
@@ -235,6 +239,7 @@ impl Default for TestConfig {
             auto_cleanup: true,
             use_raw_lba_probe: true,
             error_scan_quick: false,
+            error_scan_write: false,
             error_scan_start_gb: 0.0,
             error_scan_end_gb: 0.0,
             safety_margin_mb: 64,
@@ -478,6 +483,7 @@ mod tests {
             auto_cleanup: true,
             use_raw_lba_probe: false,
             error_scan_quick: true,
+            error_scan_write: false,
             error_scan_start_gb: 0.0,
             error_scan_end_gb: 0.0,
             safety_margin_mb: 16,
