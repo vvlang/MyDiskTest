@@ -168,7 +168,7 @@ pub fn render_chip_panel(
                                 row_kv(
                                     ui,
                                     "厂商 / 型号",
-                                    &format!("{} {}", d.vendor, d.model).trim().to_string(),
+                                    &format_vendor_model(&d.vendor, &d.model),
                                 );
                             }
                             if let Some(ref sn) = d.serial {
@@ -624,6 +624,24 @@ fn warning_banner(ui: &mut Ui, color: Color32, text: &str) {
             ui.colored_label(color, RichText::new(text).strong());
         });
     ui.add_space(6.0);
+}
+
+fn format_vendor_model(vendor: &str, model: &str) -> String {
+    let v = vendor.trim();
+    let m = model.trim();
+    if v.is_empty() {
+        return m.to_string();
+    }
+    if m.is_empty() {
+        return v.to_string();
+    }
+    let v_lower = v.to_ascii_lowercase();
+    let m_lower = m.to_ascii_lowercase();
+    if m_lower == v_lower || m_lower.starts_with(&format!("{} ", v_lower)) {
+        m.to_string()
+    } else {
+        format!("{} {}", v, m)
+    }
 }
 
 fn row_kv(ui: &mut Ui, k: &str, v: &str) {

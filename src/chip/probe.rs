@@ -2607,7 +2607,7 @@ fn probe_windows_scsi_flash(disk: &DiskInfo, db: &ChipDatabase, insp: &mut ChipI
 }
 
 /// Decodes ATA IDENTIFY DEVICE 512-byte response: words 27..46 (Model) and words 23..26 (Firmware).
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn parse_ata_identify_model_fw(ata: &[u8]) -> Option<(String, String)> {
     if ata.len() < 512 {
         return None;
@@ -2620,7 +2620,10 @@ fn parse_ata_identify_model_fw(ata: &[u8]) -> Option<(String, String)> {
             bytes.push(hi);
             bytes.push(lo);
         }
-        String::from_utf8_lossy(&bytes).trim().to_string()
+        String::from_utf8_lossy(&bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let model = decode_ata_str(27, 20);
     let fw = decode_ata_str(23, 4);
@@ -2848,5 +2851,21 @@ mod tests {
         assert_eq!(kt_order[0], ProbeFamily::AsolidIs918);
         assert_eq!(kt_order[1], ProbeFamily::Phison);
         assert_eq!(kt_order.len(), 16);
+
+        // ATA IDENTIFY whitespace collapsing (e.g. "KINGBANK   KM100" -> "KINGBANK KM100")
+        let mut ata = vec![0x20u8; 512];
+        let write_ata_str = |buf: &mut [u8], start_word: usize, s: &str| {
+            let b = s.as_bytes();
+            for (i, chunk) in b.chunks(2).enumerate() {
+                let w = start_word + i;
+                buf[w * 2 + 1] = chunk[0];
+                buf[w * 2] = *chunk.get(1).unwrap_or(&b' ');
+            }
+        };
+        write_ata_str(&mut ata, 27, "KINGBANK   KM100");
+        write_ata_str(&mut ata, 23, "R0718A");
+        let (m, fw) = parse_ata_identify_model_fw(&ata).expect("ATA IDENTIFY parse");
+        assert_eq!(m, "KINGBANK KM100");
+        assert_eq!(fw, "R0718A");
     }
 }

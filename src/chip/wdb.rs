@@ -185,14 +185,23 @@ impl ChipDatabase {
             }
         }
 
-        // Append supplemental modern 2020-2026 USB 3.2 / USB4 / NVMe bridge controllers
+        // Append supplemental modern 2020-2026 USB 3.2 / USB4 / NVMe & SATA bridge controllers
         // ONLY when not already present in Chips.wdb so Chips.wdb remains authoritative.
         for rec in supplemental_controllers() {
-            let key = (rec.vid.clone(), rec.pid.clone());
-            if !by_vid_pid.contains_key(&key) {
-                let idx = controllers.len();
-                controllers.push(rec);
-                by_vid_pid.entry(key).or_default().push(idx);
+            if rec.pid == "*" {
+                if !by_vid_wild.contains_key(&rec.vid) {
+                    let idx = controllers.len();
+                    let vid = rec.vid.clone();
+                    controllers.push(rec);
+                    by_vid_wild.entry(vid).or_default().push(idx);
+                }
+            } else {
+                let key = (rec.vid.clone(), rec.pid.clone());
+                if !by_vid_pid.contains_key(&key) {
+                    let idx = controllers.len();
+                    controllers.push(rec);
+                    by_vid_pid.entry(key).or_default().push(idx);
+                }
             }
         }
 
@@ -678,17 +687,46 @@ fn supplemental_controllers() -> Vec<ControllerRecord> {
         ("04E8", "4001", "Samsung (三星)", "Samsung PSSD T7 Shield / T9", "三星原厂高速移动固态硬盘"),
         ("21C4", "0CD1", "Lexar (雷克沙)", "Lexar JumpDrive 系列", "雷克沙零售盘"),
         // ---- Modern USB 3.2 / USB4 NVMe & SATA Bridges & Card Readers ----
+        ("0BDA", "9201", "Realtek (瑞昱)", "RTL9201 (USB 3.1 Gen1 SATA 桥接)", "瑞昱 5Gbps SATA 移动硬盘盒主控"),
         ("0BDA", "9210", "Realtek (瑞昱)", "RTL9210 / RTL9210B (USB 3.2 NVMe/SATA 桥接)", "常见于 10Gbps 固态硬盘盒与高速固态 U 盘"),
+        ("0BDA", "9211", "Realtek (瑞昱)", "RTL9210B / RTL9211 (USB 3.2 NVMe/SATA 桥接)", "常见于 10Gbps 双协议移动固态硬盘盒"),
         ("0BDA", "9220", "Realtek (瑞昱)", "RTL9220DP (USB 3.2 Gen2x2 20Gbps 桥接)", "20Gbps 高速 NVMe 桥接主控"),
         ("0BDA", "0328", "Realtek (瑞昱)", "RTS5328 / RTS5329 (USB 3.0 读卡器)", "瑞昱高速 SD/TF 读卡器主控"),
+        // ---- Initio (晶量科技 USB-SATA 桥接主控系列) ----
+        ("13FD", "3960", "Initio (晶量)", "INIC-3639 / INIC-3639PN (USB 3.1 Gen1 SATA 桥接)", "晶量 5Gbps USB-SATA 6Gbps 桥接主控（支持 UASP 与 SAT-16 穿透）"),
+        ("13FD", "3940", "Initio (晶量)", "INIC-3619 / INIC-3639 (USB 3.0/3.1 SATA 桥接)", "晶量 USB 3.0/3.1 移动硬盘盒桥接主控"),
+        ("13FD", "3920", "Initio (晶量)", "INIC-3609 / INIC-3619 (USB 3.0 SATA 桥接)", "晶量 USB 3.0 移动硬盘盒桥接主控"),
+        ("13FD", "3910", "Initio (晶量)", "INIC-3609 (USB 3.0 SATA 桥接)", "晶量 USB 3.0 移动硬盘盒桥接主控"),
+        ("13FD", "3609", "Initio (晶量)", "INIC-3609 (USB 3.0 SATA 桥接)", "晶量 USB 3.0 移动硬盘盒桥接主控"),
+        ("13FD", "1840", "Initio (晶量)", "INIC-1608L / INIC-1618L (USB 2.0/3.0 SATA 桥接)", "晶量 SATA 移动硬盘盒桥接主控"),
+        ("13FD", "1609", "Initio (晶量)", "INIC-1609 (USB 2.0 SATA 桥接)", "晶量 USB 2.0 移动硬盘盒桥接主控"),
+        ("13FD", "1340", "Initio (晶量)", "INIC-1610L (USB 2.0 SATA 桥接)", "晶量 USB 2.0 移动硬盘盒桥接主控"),
+        ("13FD", "1240", "Initio (晶量)", "INIC-1611L (USB 2.0 SATA 桥接)", "晶量 USB 2.0 移动硬盘盒桥接主控"),
+        ("13FD", "1040", "Initio (晶量)", "INIC-1511L / INIC-1605 (USB 2.0 桥接)", "晶量 USB 2.0 硬盘盒桥接主控"),
+        ("13FD", "*", "Initio (晶量)", "INIC 系列 (USB-SATA 桥接主控)", "晶量科技 USB-SATA 硬盘盒/转接桥接主控"),
+        // ---- JMicron (智微) ----
         ("152D", "0562", "JMicron (智微)", "JMS562 (USB 3.0 SATA 桥接)", "智微移动硬盘盒主控"),
+        ("152D", "0567", "JMicron (智微)", "JMS567 (USB 3.0 SATA 桥接)", "智微经典 SATA 移动硬盘盒主控"),
         ("152D", "0578", "JMicron (智微)", "JMS578 (USB 3.0 SATA 桥接)", "常见于 SATA 移动硬盘盒"),
+        ("152D", "0579", "JMicron (智微)", "JMS579 (USB 3.1 Gen1 SATA 桥接)", "智微 SATA 移动硬盘盒主控"),
         ("152D", "0583", "JMicron (智微)", "JMS583 (USB 3.1 Gen2 NVMe 桥接)", "常见于 10Gbps NVMe 移动固态硬盘盒"),
+        ("152D", "0586", "JMicron (智微)", "JMS586U (USB 3.2 Gen2x2 20Gbps 桥接)", "20Gbps 高速 NVMe 桥接主控"),
+        ("152D", "1561", "JMicron (智微)", "JMS561 (USB 3.0 双盘位 SATA/RAID 桥接)", "智微双盘位硬盘底座/RAID 盒主控"),
+        // ---- ASMedia (祥硕) ----
+        ("174C", "1051", "ASMedia (祥硕)", "ASM1051 / ASM1053E (USB 3.0 SATA 桥接)", "祥硕经典 SATA 硬盘盒主控"),
         ("174C", "1153", "ASMedia (祥硕)", "ASM1153E (USB 3.0 SATA 桥接)", "祥硕经典 SATA 硬盘盒主控"),
+        ("174C", "235C", "ASMedia (祥硕)", "ASM235CM (USB 3.1 Gen2 SATA 桥接)", "祥硕 10Gbps SATA 硬盘盒主控"),
         ("174C", "55AA", "ASMedia (祥硕)", "ASM1153E / ASM235CM (USB 3.1 SATA 桥接)", "祥硕高速 SATA 硬盘盒主控"),
         ("174C", "2362", "ASMedia (祥硕)", "ASM2362 (USB 3.1 Gen2 NVMe 桥接)", "10Gbps NVMe 桥接主控"),
         ("174C", "2364", "ASMedia (祥硕)", "ASM2364 (USB 3.2 Gen2x2 20Gbps 桥接)", "20Gbps NVMe 桥接主控"),
         ("174C", "2464", "ASMedia (祥硕)", "ASM2464PD (USB4 / Thunderbolt 4 40Gbps)", "40Gbps USB4 旗舰硬盘盒主控"),
+        // ---- VIA Labs / Norelsys / Sunplus (威锋 / 诺芯盛 / 凌阳 USB-SATA 桥接) ----
+        ("2109", "0715", "VIA Labs (威锋)", "VL715 (USB 3.0 SATA 桥接)", "威锋 USB 3.0 SATA 移动硬盘盒主控"),
+        ("2109", "0716", "VIA Labs (威锋)", "VL716 (USB 3.1 Gen2 SATA 桥接)", "威锋 10Gbps SATA 移动硬盘盒主控"),
+        ("2537", "1066", "Norelsys (诺芯盛)", "NS1066 (USB 3.0 SATA 桥接)", "诺芯盛 USB 3.0 SATA 移动硬盘盒主控"),
+        ("2537", "1068", "Norelsys (诺芯盛)", "NS1068 (USB 3.0 SATA 桥接)", "诺芯盛常见 SATA 硬盘盒/易驱线主控"),
+        ("2537", "1081", "Norelsys (诺芯盛)", "NS1081 (USB 3.0 SATA 桥接)", "诺芯盛高速 SATA 移动硬盘盒主控"),
+        ("1BCF", "0C31", "Sunplus (凌阳)", "SPIF301 / SPIF302 (USB 3.0 SATA 桥接)", "凌阳 USB 3.0 SATA 硬盘盒桥接主控"),
         // ---- Yeestor / SiliconGo / DM / Micov / ITE / Skymedi (from ChipGenius v4.21 dispatcher) ----
         ("BA57", "0001", "Yeestor / SiliconGo (得一微/硅格)", "SG1580 (DM8233) / SG1581 (DM8235)", "得一微/点序 USB 3.0 主控方案"),
         ("23A9", "EF18", "Yeestor / SiliconGo (得一微/硅格)", "SG1581 (DM8235) / YS9082", "得一微/硅格 U 盘主控方案"),
@@ -835,5 +873,19 @@ mod tests {
             .find(|f| f.flash_id.starts_with("B5"))
             .expect("SpecTek entry");
         assert!(spectek.is_downgraded);
+
+        // Initio INIC-3639PN real-world hardware (VID=13FD PID=3960) & wildcard fallback
+        let initio = db
+            .lookup_controller("0x13FD", "0x3960", Some("0110"))
+            .expect("Initio INIC-3639PN match");
+        assert!(!initio.is_wildcard);
+        assert!(initio.primary.chip_vendor.contains("Initio"));
+        assert!(initio.primary.controller.contains("INIC-3639PN"));
+
+        let initio_wild = db
+            .lookup_controller("13FD", "9999", None)
+            .expect("Initio wildcard fallback");
+        assert!(initio_wild.is_wildcard);
+        assert!(initio_wild.primary.chip_vendor.contains("Initio"));
     }
 }
